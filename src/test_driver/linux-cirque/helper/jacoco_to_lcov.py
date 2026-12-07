@@ -12,461 +12,637 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import argparse
 import glob
+import logging
 import os
-import struct
-import xml.etree.ElementTree as ET
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import defusedxml.ElementTree as ET
+except ImportError:
+    import xml.etree.ElementTree as ET
+
+logger = logging.getLogger(__name__)
+
+_EXCLUDED_CLASS_EXACT = frozenset({
+    "CoverageDumpHelper.class",
+    "CoverageReceiver.class",
+    "R.class",
+    "BuildConfig.class",
+})
+_EXCLUDED_CLASS_PREFIXES = (
+    "CoverageDumpHelper$",
+    "CoverageReceiver$",
+    "R$",
+)
 
 
-def read_ec(ec_file):
-    with open(ec_file, 'rb') as f:
-        header = f.read(5)
-        if not header.startswith(b'\x01\xc0\xc0'):
-            return {}
-        data = f.read()
+def find_java_binary() -> str:
+    """Returns the executable path to ``java`` from ``JAVA_HOME`` or ``PATH``.
 
-    idx = 0
+    Raises:
+        RuntimeError: If no executable Java runtime binary is available.
+    """
+    java_home = os.environ.get("JAVA_HOME", "")
+    if java_home:
+        candidate = os.path.join(java_home, "bin", "java")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    java_on_path = shutil.which("java")
+    if (
+        java_on_path
+        and os.path.isfile(java_on_path)
+        and os.access(java_on_path, os.X_OK)
+    ):
+        return java_on_path
+    msg = (
+        "Java runtime not found; set JAVA_HOME or install java on PATH to run "
+        "jacococli.jar."
+    )
+    logger.error("%s", msg)
+    raise RuntimeError(msg)
 
-    def read_i64():
-        nonlocal idx
-        if idx + 8 > len(data):
-            raise EOFError("Truncated i64")
-        v = struct.unpack_from('>q', data, idx)[0]
-        idx += 8
-        return v
 
-    def read_utf():
-        nonlocal idx
-        if idx + 2 > len(data):
-            raise EOFError("Truncated UTF length")
-        length = struct.unpack_from('>H', data, idx)[0]
-        idx += 2
-        if idx + length > len(data):
-            raise EOFError("Truncated UTF payload")
-        v = data[idx: idx + length].decode('utf-8', errors='replace')
-        idx += length
-        return v
+def group_class_dirs_by_module(
+    class_dirs: list[str],
+    chip_root: str = "",
+) -> list[list[str]]:
+    """Groups existing class directories by their Gradle module root.
 
-    def read_var_int():
-        nonlocal idx
-        v = 0
-        shift = 0
-        while True:
-            if idx >= len(data):
-                raise EOFError("Truncated varint")
-            b = data[idx]
-            idx += 1
-            v |= (b & 0x7F) << shift
-            if (b & 0x80) == 0:
-                break
-            shift += 7
-        return v
+    Each directory is grouped under the parent immediately before the first
+    ``intermediates`` or ``tmp`` path segment (skipping ancestor segments above
+    ``chip_root`` or the OS temporary directory so checkouts located under a
+    ``tmp`` parent do not collapse across modules). Directories without either
+    marker form standalone single-element groups.
 
-    classes = {}
-    while idx < len(data):
+    Args:
+        class_dirs: Directories containing compiled ``.class`` files.
+        chip_root: Optional repository root constraining segment inspection.
+
+    Returns:
+        Deterministically sorted groups of normalized existing class dirs.
+    """
+    existing = sorted(
+        {os.path.normpath(d) for d in class_dirs if d and os.path.isdir(d)}
+    )
+    if not existing:
+        return []
+
+    abs_paths = [os.path.abspath(d) for d in existing]
+    abs_root = Path(os.path.abspath(chip_root)) if chip_root else None
+    temp_root = Path(os.path.abspath(tempfile.gettempdir()))
+    common_parts: tuple[str, ...] = ()
+    if len(abs_paths) > 1:
         try:
-            block_type = data[idx]
-            idx += 1
-            if block_type == 0x10:
-                read_utf()
-                read_i64()
-                read_i64()
-            elif block_type == 0x11:
-                read_i64()
-                name = read_utf()
-                probes_count = read_var_int()
-                bytes_len = (probes_count + 7) // 8
-                probes = data[idx: idx + bytes_len]
-                if len(probes) < bytes_len:
-                    print(f"Short probes! {len(probes)} < {bytes_len}")
+            common_parts = Path(os.path.commonpath(abs_paths)).parts
+        except ValueError:
+            common_parts = ()
+
+    groups: dict[str, list[str]] = {}
+    for norm_dir, abs_str in zip(existing, abs_paths):
+        abs_path = Path(abs_str)
+        parts = abs_path.parts
+        start_idx = 1 if abs_path.is_absolute() else 0
+        anchored_to_root = False
+        if abs_root is not None:
+            try:
+                rel = abs_path.relative_to(abs_root)
+                start_idx = len(parts) - len(rel.parts)
+                anchored_to_root = True
+            except ValueError:
+                pass
+        if not anchored_to_root:
+            try:
+                rel_tmp = abs_path.relative_to(temp_root)
+                start_idx = max(start_idx, len(parts) - len(rel_tmp.parts))
+            except ValueError:
+                pass
+
+        module_root = abs_str
+        for idx in range(start_idx, len(parts)):
+            part = parts[idx]
+            if part == "intermediates":
+                module_root = str(Path(*parts[:idx]))
+                break
+            if part == "tmp":
+                is_kotlin_tmp = (
+                    idx + 1 < len(parts) and parts[idx + 1] == "kotlin-classes"
+                )
+                if anchored_to_root or idx >= len(common_parts) or is_kotlin_tmp:
+                    module_root = str(Path(*parts[:idx]))
                     break
-                idx += bytes_len
-                bools = []
-                for i in range(probes_count):
-                    bools.append(bool((probes[i // 8] >> (i % 8)) & 1))
-                if name not in classes:
-                    classes[name] = bools
-                else:
-                    classes[name] = [a or b for a, b in zip(classes[name], bools)]
-            else:
-                print(f"Unknown block {block_type} at {idx}")
-                break
-        except (EOFError, struct.error, IndexError) as exc:
-            print(f"Truncated .ec block in {ec_file} at {idx}: {exc}")
-            break
-    return classes
+        groups.setdefault(module_root, []).append(norm_dir)
+
+    return [sorted(groups[key]) for key in sorted(groups)]
 
 
-class ClassFile:
-    def __init__(self, data):
-        self.data = data
-        self.idx = 0
-        self.cp = [None]
-
-    def read_u1(self):
-        v = self.data[self.idx]
-        self.idx += 1
-        return v
-
-    def read_u2(self):
-        v = struct.unpack_from('>H', self.data, self.idx)[0]
-        self.idx += 2
-        return v
-
-    def read_u4(self):
-        v = struct.unpack_from('>I', self.data, self.idx)[0]
-        self.idx += 4
-        return v
-
-    def read_utf(self):
-        length = self.read_u2()
-        v = self.data[self.idx: self.idx + length].decode('utf-8', errors='ignore')
-        self.idx += length
-        return v
-
-    def parse(self):
-        magic = self.read_u4()
-        if magic != 0xCAFEBABE:
-            return
-        self.read_u2()
-        self.read_u2()
-        cp_count = self.read_u2()
-        i = 1
-        while i < cp_count:
-            tag = self.read_u1()
-            if tag == 1:
-                self.cp.append(self.read_utf())
-                i += 1
-                continue
-            if tag == 7:
-                self.cp.append(('Class', self.read_u2()))
-                i += 1
-                continue
-            if tag in (8, 16, 19, 20):
-                self.read_u2()
-            elif tag == 15:
-                self.read_u1()
-                self.read_u2()
-            elif tag in (9, 10, 11, 12, 17, 18):
-                self.read_u4()
-            elif tag in (3, 4):
-                self.cp.append(self.read_u4())
-                i += 1
-                continue
-            elif tag in (5, 6):
-                self.cp.append(self.read_u4())
-                self.cp.append(self.read_u4())
-                i += 2
-                continue
-            self.cp.append(None)
-            i += 1
-
-        self.read_u2()
-        self.this_class = self.read_u2()
-        self.super_class = self.read_u2()
-        ifs_cnt = self.read_u2()
-        self.idx += 2 * ifs_cnt
-
-        f_cnt = self.read_u2()
-        for _ in range(f_cnt):
-            self.read_u2()
-            self.read_u2()
-            self.read_u2()
-            attr_cnt = self.read_u2()
-            for _ in range(attr_cnt):
-                self.read_u2()
-                attr_len = self.read_u4()
-                self.idx += attr_len
-
-        m_cnt = self.read_u2()
-        self.methods = []
-        for _ in range(m_cnt):
-            self.read_u2()
-            name_idx = self.read_u2()
-            desc_idx = self.read_u2()
-            attr_cnt = self.read_u2()
-            attrs = []
-            for _ in range(attr_cnt):
-                attr_name_idx = self.read_u2()
-                attr_len = self.read_u4()
-                attr_data = self.data[self.idx: self.idx + attr_len]
-                self.idx += attr_len
-                attrs.append((self.cp[attr_name_idx] if attr_name_idx < len(self.cp) else None, attr_data))
-            name = self.cp[name_idx] if name_idx < len(self.cp) else None
-            desc = self.cp[desc_idx] if desc_idx < len(self.cp) else None
-            self.methods.append((name, desc, attrs))
-
-        attr_cnt = self.read_u2()
-        self.source_file = None
-        for _ in range(attr_cnt):
-            name_idx = self.read_u2()
-            attr_len = self.read_u4()
-            attr_name = self.cp[name_idx]
-            if attr_name == "SourceFile":
-                sf_idx = struct.unpack_from('>H', self.data, self.idx)[0]
-                self.source_file = self.cp[sf_idx]
-            self.idx += attr_len
+def _is_excluded_class_file(filename: str) -> bool:
+    """Returns True for generated or coverage helper class files to omit."""
+    if filename in _EXCLUDED_CLASS_EXACT:
+        return True
+    return filename.endswith(".class") and filename.startswith(
+        _EXCLUDED_CLASS_PREFIXES
+    )
 
 
-def parse_class_coverage(class_data, probes):
-    cf = ClassFile(class_data)
+def _stage_module_classfiles(module_dirs: list[str], stage_dir: str) -> int:
+    """Stages loose, non-excluded ``*.class`` files for one module directory set.
+
+    Ignores ``.jar`` files and non-class entries, excludes coverage helper and
+    Android generated classes, and keeps the first sorted source when multiple
+    directories within the same module share a relative path.
+    """
+    seen_rel: set[str] = set()
+    staged_count = 0
+    for cdir in sorted(module_dirs):
+        for dirpath, dirnames, filenames in os.walk(cdir):
+            dirnames.sort()
+            for fname in sorted(filenames):
+                if not fname.endswith(".class") or _is_excluded_class_file(fname):
+                    continue
+                src_path = os.path.join(dirpath, fname)
+                if not os.path.isfile(src_path):
+                    continue
+                rel_path = os.path.relpath(src_path, cdir)
+                if rel_path in seen_rel:
+                    continue
+                seen_rel.add(rel_path)
+                dst_path = os.path.join(stage_dir, rel_path)
+                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+                abs_src = os.path.abspath(src_path)
+                try:
+                    os.symlink(abs_src, dst_path)
+                except OSError:
+                    shutil.copy2(abs_src, dst_path)
+                staged_count += 1
+    return staged_count
+
+
+def _resolve_source_path(
+    pkg_path: str,
+    source_file: str,
+    source_dirs: list[str] | None,
+    chip_root: str,
+    require_existing: bool = False,
+) -> str | None:
+    """Resolves a Java/Kotlin source file relative to ``source_dirs`` or ``chip_root``.
+
+    Returns ``None`` when ``require_existing`` is True and no candidate path is
+    an existing file.
+    """
+    for sd in source_dirs or []:
+        if not sd:
+            continue
+        base = sd if os.path.isabs(sd) else os.path.join(chip_root, sd)
+        candidate = os.path.join(base, pkg_path, source_file)
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    root_candidate = os.path.join(chip_root, pkg_path, source_file)
+    if os.path.isfile(root_candidate):
+        return os.path.abspath(root_candidate)
+    if require_existing:
+        return None
+    return os.path.normpath(root_candidate)
+
+
+def _parse_jacoco_xml(
+    xml_file: str,
+    chip_root: str,
+    source_dirs: list[str] | None,
+    merged_lines: dict[str, dict[int, int]],
+    merged_methods: dict[str, dict[str, tuple[int, int]]],
+    require_existing: bool = False,
+) -> None:
+    """Parses line and method counters from a JaCoCo XML file into merged maps."""
     try:
-        cf.parse()
-    except Exception:
-        return None, {}, {}
+        tree = ET.parse(xml_file)
+    except (ET.ParseError, OSError, ValueError) as exc:
+        msg = f"Failed to parse JaCoCo XML report {xml_file}: {exc}"
+        logger.error("%s", msg)
+        raise RuntimeError(msg) from exc
 
-    short_class_name = "Unknown"
-    if hasattr(cf, 'this_class') and cf.this_class < len(cf.cp):
-        class_info = cf.cp[cf.this_class]
-        if isinstance(class_info, tuple) and class_info[0] == 'Class':
-            full_class_name = cf.cp[class_info[1]]
-            short_class_name = full_class_name.split('/')[-1]
-
-    line_hits = {}
-    method_hits = {}
-    lines_found = set()
-
-    for method_name, descriptor, attrs in cf.methods:
-        if method_name == '$jacocoInit':
-            continue
-        method_key = f"{short_class_name}::{method_name}{descriptor}"
-        code_attr = None
-        for aname, adata in attrs:
-            if aname == 'Code':
-                code_attr = adata
-                break
-        if not code_attr:
-            continue
-
-        idx = 0
-
-        def read_u2():
-            nonlocal idx
-            v = struct.unpack_from('>H', code_attr, idx)[0]
-            idx += 2
-            return v
-
-        def read_u4():
-            nonlocal idx
-            v = struct.unpack_from('>I', code_attr, idx)[0]
-            idx += 4
-            return v
-
-        read_u2()
-        read_u2()
-        code_len = read_u4()
-        code = code_attr[idx: idx + code_len]
-        idx += code_len
-
-        exc_cnt = read_u2()
-        idx += 8 * exc_cnt
-
-        attr_cnt = read_u2()
-        line_numbers = []
-        for _ in range(attr_cnt):
-            attr_name_idx = read_u2()
-            attr_len = read_u4()
-            attr_data = code_attr[idx: idx + attr_len]
-            idx += attr_len
-
-            if cf.cp[attr_name_idx] == 'LineNumberTable':
-                lnt_idx = 0
-                lnt_len = struct.unpack_from('>H', attr_data, lnt_idx)[0]
-                lnt_idx += 2
-                for _ in range(lnt_len):
-                    start_pc = struct.unpack_from('>H', attr_data, lnt_idx)[0]
-                    lnt_idx += 2
-                    line_num = struct.unpack_from('>H', attr_data, lnt_idx)[0]
-                    lnt_idx += 2
-                    line_numbers.append((start_pc, line_num))
-                    lines_found.add(line_num)
-
-        line_numbers.sort()
-
-        def get_line(pc):
-            best = -1
-            for spc, ln in line_numbers:
-                if pc >= spc:
-                    best = ln
-            return best
-
-        cidx = 0
-        method_hit = 0
-        if probes:
-            while cidx < len(code):
-                opcode = code[cidx]
-                if opcode == 0x04 and cidx + 1 < len(code) and code[cidx + 1] == 0x54:
-                    probe_id = -1
-                    if cidx >= 3 and code[cidx - 3] == 0x11:
-                        probe_id = struct.unpack_from('>H', code, cidx - 2)[0]
-                    elif cidx >= 2 and code[cidx - 2] == 0x10:
-                        probe_id = code[cidx - 1]
-                    elif cidx >= 1 and 0x03 <= code[cidx - 1] <= 0x08:
-                        probe_id = code[cidx - 1] - 0x03
-
-                    if probe_id != -1 and probe_id < len(probes):
-                        line = get_line(cidx)
-                        if line != -1:
-                            if probes[probe_id]:
-                                line_hits[line] = 1
-                                method_hit = 1
-                            elif line not in line_hits:
-                                line_hits[line] = 0
-                cidx += 1
-
-        if line_numbers:
-            first_line = line_numbers[0][1]
-            method_hits[method_key] = (first_line, method_hit)
-
-    if probes is None:
-        for ln in lines_found:
-            line_hits.setdefault(ln, 0)
-    elif any(probes) and sum(line_hits.values()) == 0 and lines_found:
-        line_hits[min(lines_found)] = 1
-
-    return cf.source_file, line_hits, method_hits
-
-
-def process_ec(ec_dirs, class_dirs, source_dirs, output, chip_root):
-    ec_files = []
-    for d in ec_dirs:
-        ec_files.extend(glob.glob(os.path.join(d, '**', '*.ec'), recursive=True))
-
-    classes = {}
-    for f in ec_files:
-        c = read_ec(f)
-        for k, v in c.items():
-            if k not in classes:
-                classes[k] = v
-            else:
-                classes[k] = [a or b for a, b in zip(classes[k], v)]
-
-    class_files = []
-    for d in class_dirs:
-        class_files.extend(glob.glob(os.path.join(d, '**', '*.class'), recursive=True))
-
-    lcov = {}
-    lcov_methods = {}
-    for cf in class_files:
-        with open(cf, 'rb') as f:
-            data = f.read()
-        if len(data) < 4:
-            continue
-        magic = struct.unpack_from('>I', data, 0)[0]
-        if magic != 0xCAFEBABE:
-            continue
-
-        c_obj = ClassFile(data)
-        try:
-            c_obj.parse()
-        except Exception:
-            continue
-
-        if not hasattr(c_obj, 'this_class') or c_obj.this_class >= len(c_obj.cp):
-            continue
-        class_info = c_obj.cp[c_obj.this_class]
-        if not (isinstance(class_info, tuple) and class_info[0] == 'Class'):
-            continue
-        this_class_name = c_obj.cp[class_info[1]]
-        if not this_class_name:
-            continue
-
-        probes = classes.get(this_class_name)
-        source_file, line_hits, method_hits = parse_class_coverage(data, probes)
-        if not source_file or (not line_hits and not method_hits):
-            continue
-
-        abs_path = None
-        pkg_path = os.path.dirname(this_class_name)
-        for sd in source_dirs:
-            candidate = os.path.join(sd, pkg_path, source_file)
-            if os.path.exists(candidate):
-                abs_path = os.path.abspath(candidate)
-                break
-
-        if not abs_path:
-            continue
-
-        if abs_path not in lcov:
-            lcov[abs_path] = {}
-        for line_no, h in line_hits.items():
-            if line_no not in lcov[abs_path]:
-                lcov[abs_path][line_no] = h
-            else:
-                lcov[abs_path][line_no] += h
-
-        if abs_path not in lcov_methods:
-            lcov_methods[abs_path] = {}
-        for m, (fl, h) in method_hits.items():
-            if m not in lcov_methods[abs_path]:
-                lcov_methods[abs_path][m] = [fl, h]
-            else:
-                lcov_methods[abs_path][m][1] += h
-
-    with open(output, 'w') as f:
-        for path, hits in lcov.items():
-            f.write(f"SF:{path}\n")
-            m_hits = lcov_methods.get(path, {})
-            fnf = len(m_hits)
-            fnh = 0
-            sorted_methods = sorted(m_hits.items(), key=lambda x: (x[1][0], x[0]))
-            for m, (fl, h) in sorted_methods:
-                f.write(f"FN:{fl},{m}\n")
-            for m, (fl, h) in sorted_methods:
-                f.write(f"FNDA:{h},{m}\n")
-                if h > 0:
-                    fnh += 1
-            if fnf > 0:
-                f.write(f"FNF:{fnf}\n")
-                f.write(f"FNH:{fnh}\n")
-            lh = 0
-            for line_no, h in sorted(hits.items()):
-                f.write(f"DA:{line_no},{h}\n")
-                if h > 0:
-                    lh += 1
-            f.write(f"LF:{len(hits)}\n")
-            f.write(f"LH:{lh}\n")
-            f.write("end_of_record\n")
-
-
-def process_xml(xml_file, output, chip_root):
-    tree = ET.parse(xml_file)
     root = tree.getroot()
-    with open(output, 'w') as f:
-        for package in root.findall('package'):
-            pkg_name = package.get('name')
-            for sourcefile in package.findall('sourcefile'):
-                src_name = sourcefile.get('name')
-                filepath = os.path.join(chip_root, pkg_name, src_name)
-                f.write('SF:' + filepath + '\n')
-                lf = 0
+    for package in root.findall("package"):
+        pkg_name = package.get("name") or ""
+        for cls_elem in package.findall("class"):
+            src_name = cls_elem.get("sourcefilename") or ""
+            class_name = cls_elem.get("name") or ""
+            simple_class = class_name.rsplit("/", 1)[-1]
+            if not src_name or not simple_class:
+                continue
+            filepath = _resolve_source_path(
+                pkg_name,
+                src_name,
+                source_dirs,
+                chip_root,
+                require_existing=require_existing,
+            )
+            if filepath is None:
+                continue
+            file_methods = merged_methods.setdefault(filepath, {})
+            for method_elem in cls_elem.findall("method"):
+                m_name = method_elem.get("name") or ""
+                m_desc = method_elem.get("desc") or ""
+                line_str = method_elem.get("line")
+                if not m_name or line_str is None:
+                    continue
+                try:
+                    line_no = int(line_str)
+                except ValueError:
+                    continue
+                if line_no <= 0:
+                    continue
+                method_counter = None
+                for counter in method_elem.findall("counter"):
+                    if counter.get("type") == "METHOD":
+                        method_counter = counter
+                        break
+                if method_counter is None:
+                    continue
+                try:
+                    covered = int(method_counter.get("covered", "0"))
+                except ValueError:
+                    continue
+                hit = 1 if covered > 0 else 0
+                method_key = f"{simple_class}.{m_name}{m_desc}"
+                existing = file_methods.get(method_key)
+                if existing is None:
+                    file_methods[method_key] = (line_no, hit)
+                else:
+                    file_methods[method_key] = (
+                        min(existing[0], line_no),
+                        max(existing[1], hit),
+                    )
+
+        for sourcefile in package.findall("sourcefile"):
+            src_name = sourcefile.get("name") or ""
+            if not src_name:
+                continue
+            filepath = _resolve_source_path(
+                pkg_name,
+                src_name,
+                source_dirs,
+                chip_root,
+                require_existing=require_existing,
+            )
+            if filepath is None:
+                continue
+            file_lines = merged_lines.setdefault(filepath, {})
+            for line in sourcefile.findall("line"):
+                nr = line.get("nr")
+                ci = line.get("ci")
+                if nr is None or ci is None:
+                    continue
+                try:
+                    line_no = int(nr)
+                    ci_val = int(ci)
+                except ValueError:
+                    continue
+                if line_no <= 0 or ci_val < 0:
+                    continue
+                file_lines[line_no] = max(file_lines.get(line_no, 0), ci_val)
+
+
+def _write_lcov_atomic(
+    output: str,
+    merged_lines: dict[str, dict[int, int]],
+    merged_methods: dict[str, dict[str, tuple[int, int]]],
+) -> None:
+    """Writes sorted LCOV line and method records via a sibling temp file."""
+    out_dir = os.path.dirname(os.path.abspath(output))
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".jacoco_lcov_", suffix=".tmp", dir=out_dir
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for filepath in sorted(set(merged_lines) | set(merged_methods)):
+                f.write("TN:\n")
+                f.write(f"SF:{filepath}\n")
+                methods = merged_methods.get(filepath, {})
+                sorted_methods = sorted(
+                    methods.items(), key=lambda item: (item[1][0], item[0])
+                )
+                fnh = 0
+                for m_name, (m_line, _m_hit) in sorted_methods:
+                    f.write(f"FN:{m_line},{m_name}\n")
+                for m_name, (_m_line, m_hit) in sorted_methods:
+                    f.write(f"FNDA:{m_hit},{m_name}\n")
+                    if m_hit > 0:
+                        fnh += 1
+                f.write(f"FNF:{len(sorted_methods)}\n")
+                f.write(f"FNH:{fnh}\n")
+                lines = merged_lines.get(filepath, {})
                 lh = 0
-                for line in sourcefile.findall('line'):
-                    nr = line.get('nr')
-                    ci = line.get('ci')
-                    f.write(f'DA:{nr},{ci}\n')
-                    lf += 1
-                    if int(ci) > 0:
+                for line_no, hits in sorted(lines.items()):
+                    f.write(f"DA:{line_no},{hits}\n")
+                    if hits > 0:
                         lh += 1
-                f.write(f'LF:{lf}\n')
-                f.write(f'LH:{lh}\n')
-                f.write('end_of_record\n')
+                f.write(f"LF:{len(lines)}\n")
+                f.write(f"LH:{lh}\n")
+                f.write("end_of_record\n")
+        os.replace(tmp_path, output)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--ec-dir', action='append', help='Directory with .ec files')
-    parser.add_argument('--class-dirs', help='Comma separated class dirs')
-    parser.add_argument('--source-dirs', help='Comma separated source dirs')
-    parser.add_argument('--output', required=True)
-    parser.add_argument('--chip-root', required=True)
-    parser.add_argument('xml_file', nargs='?', help='Legacy XML file')
+def run_jacoco_cli(
+    jacoco_cli: str,
+    ec_files: list[str],
+    class_dirs: list[str],
+    source_dirs: list[str],
+    output: str,
+    chip_root: str,
+    timeout: int = 600,
+) -> bool:
+    """Runs ``jacococli.jar report --xml`` per Gradle module and merges to LCOV.
+
+    Each module group's loose ``.class`` files are staged into an isolated temp
+    directory (excluding generated and coverage helper classes, and ignoring
+    ``.jar`` archives) so class-ID collisions across modules cannot abort the
+    report. A single monotonic deadline spans all module invocations.
+
+    Args:
+        jacoco_cli: Path to ``jacococli.jar``.
+        ec_files: Paths to JaCoCo ``.ec`` execution data files.
+        class_dirs: Directories containing uninstrumented compiled classes.
+        source_dirs: Source root directories for resolving Java/Kotlin paths.
+        output: Destination LCOV tracefile path.
+        chip_root: Repository root directory.
+        timeout: Shared wall-clock timeout in seconds across all modules.
+
+    Returns:
+        True if at least one module was processed and LCOV output was written;
+        False when ``ec_files`` is empty or no eligible ``.class`` files exist.
+
+    Raises:
+        RuntimeError: If ``jacococli.jar`` or Java is unavailable, or if any
+            module invocation fails, times out, or produces invalid/empty XML.
+    """
+    if not jacoco_cli or not os.path.isfile(jacoco_cli):
+        msg = (
+            f"Specified jacococli.jar does not exist: {jacoco_cli}"
+            if jacoco_cli
+            else "jacococli.jar path is required to process JaCoCo .ec files"
+        )
+        logger.error("%s", msg)
+        raise RuntimeError(msg)
+
+    sorted_ec = sorted(set(ec_files))
+    if not sorted_ec:
+        logger.warning(
+            "Skipping jacococli.jar: no .ec execution data files provided"
+        )
+        return False
+
+    module_groups = group_class_dirs_by_module(class_dirs, chip_root=chip_root)
+    if not module_groups:
+        logger.warning(
+            "Skipping jacococli.jar: no existing class directories found"
+        )
+        return False
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        staged_modules: list[tuple[list[str], str]] = []
+        for idx, module_dirs in enumerate(module_groups):
+            stage_dir = os.path.join(tmpdir, f"module_{idx}")
+            os.makedirs(stage_dir, exist_ok=True)
+            if _stage_module_classfiles(module_dirs, stage_dir) > 0:
+                staged_modules.append((module_dirs, stage_dir))
+
+        if not staged_modules:
+            logger.warning(
+                "Skipping jacococli.jar: no eligible .class files staged across %d module(s)",
+                len(module_groups),
+            )
+            return False
+
+        java_bin = find_java_binary()
+        merged_lines: dict[str, dict[int, int]] = {}
+        merged_methods: dict[str, dict[str, tuple[int, int]]] = {}
+        deadline = time.monotonic() + timeout
+
+        for idx, (module_dirs, staged_dir) in enumerate(staged_modules):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                msg = (
+                    f"jacococli.jar report timed out after {timeout}s before "
+                    f"module {idx + 1}/{len(staged_modules)} ({module_dirs[0]})"
+                )
+                logger.error("%s", msg)
+                raise RuntimeError(msg)
+
+            module_xml = os.path.join(tmpdir, f"jacoco_{idx}.xml")
+            cmd = [
+                java_bin,
+                "-jar",
+                jacoco_cli,
+                "report",
+                *sorted_ec,
+                "--classfiles",
+                staged_dir,
+                "--xml",
+                module_xml,
+            ]
+            try:
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                msg = (
+                    f"jacococli.jar report timed out after {timeout}s on "
+                    f"{module_dirs[0]}: {exc}"
+                )
+                logger.error("%s", msg)
+                raise RuntimeError(msg) from exc
+            except OSError as exc:
+                msg = f"Failed to invoke jacococli.jar ({jacoco_cli}): {exc}"
+                logger.error("%s", msg)
+                raise RuntimeError(msg) from exc
+
+            if res.returncode != 0:
+                stderr = (res.stderr or "").strip()
+                msg = (
+                    f"jacococli.jar report failed for {module_dirs[0]} "
+                    f"(returncode={res.returncode}): {stderr}"
+                )
+                logger.error("%s", msg)
+                raise RuntimeError(msg)
+
+            if not os.path.isfile(module_xml) or os.path.getsize(module_xml) == 0:
+                msg = (
+                    f"jacococli.jar report did not produce a non-empty XML "
+                    f"report at {module_xml} for {module_dirs[0]}"
+                )
+                logger.error("%s", msg)
+                raise RuntimeError(msg)
+
+            _parse_jacoco_xml(
+                module_xml,
+                chip_root,
+                source_dirs,
+                merged_lines,
+                merged_methods,
+                require_existing=bool(source_dirs),
+            )
+
+        _write_lcov_atomic(output, merged_lines, merged_methods)
+        return True
+
+
+def process_ec(
+    ec_dirs: list[str] | None,
+    class_dirs: list[str],
+    source_dirs: list[str],
+    output: str,
+    chip_root: str = "",
+    jacoco_cli: str | None = None,
+    timeout: int = 600,
+) -> None:
+    """Converts JaCoCo ``.ec`` execution data into an LCOV tracefile via ``jacococli.jar``.
+
+    Args:
+        ec_dirs: Directories searched recursively for ``*.ec`` files.
+        class_dirs: Directories containing compiled uninstrumented ``.class`` files.
+        source_dirs: Source root directories for mapping packages to source files.
+        output: Destination LCOV tracefile path.
+        chip_root: Repository root directory.
+        jacoco_cli: Required path to ``jacococli.jar``.
+        timeout: Shared wall-clock timeout in seconds across all module reports.
+
+    Raises:
+        RuntimeError: If ``jacoco_cli`` is missing/invalid or ``jacococli.jar``
+            execution fails.
+    """
+    if not jacoco_cli or not os.path.isfile(jacoco_cli):
+        msg = (
+            f"Specified jacococli.jar does not exist: {jacoco_cli}"
+            if jacoco_cli
+            else "jacococli.jar path is required to process JaCoCo .ec files"
+        )
+        logger.error("%s", msg)
+        raise RuntimeError(msg)
+
+    ec_files: list[str] = []
+    for d in ec_dirs or []:
+        if d:
+            ec_files.extend(
+                sorted(glob.glob(os.path.join(d, "**", "*.ec"), recursive=True))
+            )
+
+    run_jacoco_cli(
+        jacoco_cli,
+        ec_files,
+        class_dirs,
+        source_dirs,
+        output,
+        chip_root,
+        timeout=timeout,
+    )
+
+
+def process_xml(
+    xml_file: str,
+    output: str,
+    chip_root: str = "",
+    source_dirs: list[str] | None = None,
+) -> None:
+    """Converts a single JaCoCo XML report (lines and methods) into LCOV.
+
+    Resolves each ``<package>/<sourcefile>`` entry against ``source_dirs``
+    first and falls back to ``chip_root`` when no source root contains the file.
+
+    Args:
+        xml_file: Path to the JaCoCo XML report.
+        output: Destination LCOV tracefile path.
+        chip_root: Repository root directory.
+        source_dirs: Optional list of Java/Kotlin source root directories.
+    """
+    merged_lines: dict[str, dict[int, int]] = {}
+    merged_methods: dict[str, dict[str, tuple[int, int]]] = {}
+    _parse_jacoco_xml(
+        xml_file, chip_root, source_dirs, merged_lines, merged_methods
+    )
+    _write_lcov_atomic(output, merged_lines, merged_methods)
+
+
+def main() -> None:
+    """CLI entry point for converting JaCoCo ``.ec`` or XML reports to LCOV."""
+    logging.basicConfig(
+        level=logging.INFO, format="[%(levelname)s] %(message)s"
+    )
+    parser = argparse.ArgumentParser(
+        description="Convert JaCoCo .ec execution data or XML reports to LCOV."
+    )
+    parser.add_argument(
+        "--ec-dir", action="append", help="Directory with .ec files"
+    )
+    parser.add_argument("--class-dirs", help="Comma separated class dirs")
+    parser.add_argument("--source-dirs", help="Comma separated source dirs")
+    parser.add_argument(
+        "--jacoco-cli",
+        help="Path to jacococli.jar for official XML report generation",
+    )
+    parser.add_argument(
+        "--xml",
+        dest="xml_opt",
+        help="Path to a single JaCoCo XML report to convert to LCOV",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=600,
+        help="Shared timeout in seconds across jacococli.jar invocations",
+    )
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--chip-root", required=True)
+    parser.add_argument("xml_file", nargs="?", help="Path to a JaCoCo XML report")
     args = parser.parse_args()
 
-    if args.xml_file:
-        process_xml(args.xml_file, args.output, args.chip_root)
-    else:
-        class_dirs = args.class_dirs.split(',') if args.class_dirs else []
-        source_dirs = args.source_dirs.split(',') if args.source_dirs else []
-        process_ec(args.ec_dir, class_dirs, source_dirs, args.output, args.chip_root)
+    if args.xml_opt and args.xml_file:
+        parser.error("Specify either --xml or positional xml_file, not both")
+    xml_input = args.xml_opt or args.xml_file
+    source_dirs = [d for d in (args.source_dirs or "").split(",") if d]
+
+    try:
+        if xml_input:
+            process_xml(
+                xml_input, args.output, args.chip_root, source_dirs=source_dirs
+            )
+        else:
+            if not args.ec_dir:
+                parser.error(
+                    "--ec-dir is required unless an XML file is provided"
+                )
+            class_dirs = [d for d in (args.class_dirs or "").split(",") if d]
+            process_ec(
+                args.ec_dir,
+                class_dirs,
+                source_dirs,
+                args.output,
+                args.chip_root,
+                jacoco_cli=args.jacoco_cli,
+                timeout=args.timeout,
+            )
+    except RuntimeError:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

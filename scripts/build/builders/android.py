@@ -14,6 +14,7 @@
 
 import logging
 import os
+import re
 import shlex
 from enum import Enum, auto
 
@@ -22,6 +23,8 @@ from runner.runner import Runner
 from .builder import Builder, BuilderOutput, BuildProfile, OutDirLock, lock_output_dir
 
 log = logging.getLogger(__name__)
+
+_ARGS_GN_USE_COVERAGE_RE = re.compile(r"^\s*use_coverage\s*=\s*(true|false)\s*$")
 
 
 class AndroidBoard(Enum):
@@ -131,6 +134,17 @@ class AndroidBuilder(Builder):
         self.app = app
         self.optimize_size = optimize_size
         self.use_coverage = use_coverage
+        self._coverage_skip_warned = False
+
+    @staticmethod
+    def _parse_args_gn_use_coverage(args_content: str) -> bool:
+        has_coverage = False
+        for line in args_content.splitlines():
+            code = line.split("#", 1)[0]
+            match = _ARGS_GN_USE_COVERAGE_RE.match(code)
+            if match:
+                has_coverage = match.group(1) == "true"
+        return has_coverage
 
     def _coverage_enabled(self) -> bool:
         requested = self.use_coverage or os.environ.get("CIRQUE_COVERAGE") == "1"
@@ -140,10 +154,12 @@ class AndroidBuilder(Builder):
             BuildProfile.RELEASE,
             BuildProfile.RELEASE_SIZE,
         ):
-            log.warning(
-                "Skipping coverage instrumentation for non-debug/size-optimized build %s",
-                self.identifier,
-            )
+            if not self._coverage_skip_warned:
+                log.warning(
+                    "Skipping coverage instrumentation for non-debug/size-optimized build %s",
+                    self.identifier,
+                )
+                self._coverage_skip_warned = True
             return False
         return True
 
@@ -525,18 +541,21 @@ class AndroidBuilder(Builder):
                 try:
                     with open(args_gn, encoding="utf-8") as fh:
                         args_content = fh.read()
-                    gn_has_coverage = "use_coverage=true" in args_content.replace(" ", "")
+                except OSError as exc:
+                    log.warning(
+                        "Failed to read %s to verify use_coverage setting: %s",
+                        args_gn,
+                        exc,
+                    )
+                else:
+                    gn_has_coverage = self._parse_args_gn_use_coverage(args_content)
                     want_coverage = self._coverage_enabled()
                     if gn_has_coverage != want_coverage:
-                        log.warning(
-                            "Reusing %s whose args.gn has use_coverage=%s, but requested coverage=%s; "
-                            "clean the output directory to switch coverage mode.",
-                            self.output_dir,
-                            gn_has_coverage,
-                            want_coverage,
+                        raise RuntimeError(
+                            f"Cannot reuse {self.output_dir}: args.gn has use_coverage={gn_has_coverage}, "
+                            f"but requested coverage={want_coverage}. Clean the output directory or use a "
+                            f"separate output directory to switch coverage mode."
                         )
-                except OSError:
-                    pass
 
     @lock_output_dir
     def stripSymbols(self):

@@ -38,8 +38,7 @@ it works from the Cirque CLI:
   python3 -m cirque.pcap.flow_visualizer --pcap-dir DIR --output OUT.html \
       --plugin src/test_driver/linux-cirque/mcp/matter_flow_plugin.py
 
-and through the Cirque MCP server, where register_cirque_extension() in
-matter_cirque_extension.py registers the same dissectors and layers.
+and when loaded as a flow plugin by the Cirque MCP server.
 """
 
 from __future__ import annotations
@@ -95,6 +94,21 @@ _TBR_PROXY_FWD_RE = re.compile(
     r'\[TBR-Proxy\] (\d+\.\d+) FWD (\w+)->(\w+) (\S+) -> (\S+) len=(\d+)'
     r'(?: ctr=(\d+))?'
 )
+_FILENAME_EPOCH_RE = re.compile(r'-(\d{9,10})-')
+
+
+def _infer_node_name(filename: str) -> str:
+    """Derives the canonical Cirque node name from a device log filename."""
+    base = os.path.splitext(os.path.basename(filename))[0]
+    m = _FILENAME_EPOCH_RE.search(base)
+    if m:
+        prefix = base[: m.start()]
+        suffix = base[m.end() :]
+        if '-' in suffix:
+            extra = suffix.split('-', 1)[1]
+            return f'{prefix} ({extra})'
+        return prefix
+    return base
 
 
 def _hex_to_bytes(value: Any) -> bytes:
@@ -105,8 +119,32 @@ def _hex_to_bytes(value: Any) -> bytes:
         return b''
 
 
-def _recorded_btp_version(event: FlowEvent) -> int | None:
-    """Returns the BTP version a recorded event carries, or None if unknown.
+def _btp_request_versions(att_value: bytes) -> list[int]:
+    """Unpacks 4-bit BTP protocol versions from a Capabilities Request.
+
+    Per src/ble/BleLayer.cpp (BleTransportCapabilitiesRequestMessage),
+    bytes 2..5 store up to 8 4-bit versions: even indices in the lower
+    nibble (0x0F), odd indices in the upper nibble (0xF0), terminated at
+    the first zero nibble.
+    """
+    versions: list[int] = []
+    for byte in att_value[2:6]:
+        for nibble in (byte & 0x0F, (byte >> 4) & 0x0F):
+            if nibble == 0:
+                return versions
+            versions.append(nibble)
+    return versions
+
+
+def _format_btp_versions(versions: list[int]) -> str:
+    """Formats unpacked BTP versions (e.g. [4] -> 'v4', [4, 3] -> 'v4/v3')."""
+    if not versions:
+        return 'v0'
+    return '/'.join(f'v{v}' for v in versions)
+
+
+def _recorded_btp_version(event: FlowEvent) -> str | None:
+    """Returns the BTP version label a recorded event carries, or None if unknown.
 
     Looks at `details['btp_version']` / `details['version']`, then a BTP
     handshake in `details['att_value_hex']`, then a 'vN' token in the title.
@@ -114,14 +152,19 @@ def _recorded_btp_version(event: FlowEvent) -> int | None:
     details = event.details
     for key in ('btp_version', 'version'):
         try:
-            return int(details[key])
+            return f'v{int(details[key])}'
         except (KeyError, TypeError, ValueError):
             pass
     att_value = _hex_to_bytes(details.get('att_value_hex'))
     if len(att_value) >= 3 and att_value[:2] in BTP_HANDSHAKE_MAGIC:
-        return att_value[2]
-    match = re.search(r'\bv(\d+)\b', event.title or '')
-    return int(match.group(1)) if match else None
+        is_response = str(details.get('att_opcode', '')).lower() == '0x1d' or (
+            len(att_value) == 6 and 'response' in (event.title or '').lower()
+        )
+        if is_response:
+            return f'v{att_value[2] & 0x0F}'
+        return _format_btp_versions(_btp_request_versions(att_value))
+    match = re.search(r'\b(v\d+(?:/v\d+)*)\b', event.title or '')
+    return match.group(1) if match else None
 
 
 def capture_evidence_tier(pcap_file: str) -> str:
@@ -143,23 +186,37 @@ def matter_packet_dissector(event: FlowEvent) -> FlowEvent | None:
     if 'pcap_file' not in details:
         return None
     details['evidence'] = capture_evidence_tier(details['pcap_file'])
-    att_opcode = details.get('att_opcode')
+    att_opcode = str(details.get('att_opcode', '')).lower()
+    att_value = _hex_to_bytes(details.get('att_value_hex'))
     if att_opcode in ('0x12', '0x52'):  # ATT Write Req / Write Cmd
-        att_value = _hex_to_bytes(details.get('att_value_hex'))
         if len(att_value) >= 3 and att_value[:2] in BTP_HANDSHAKE_MAGIC:
-            version = att_value[2]
+            versions = _btp_request_versions(att_value)
+            ver_label = _format_btp_versions(versions)
             event.layer = MATTER_LAYER
             event.sublayer = 'BTP'
-            event.title = f'Matter BTP v{version} Handshake'
-            event.summary = f'Matter BTP handshake protocol version {version}'
+            event.title = f'Matter BTP {ver_label} Handshake'
+            event.summary = f'Matter BTP handshake protocol {ver_label}'
             event.stage = 'GATT_CONNECT'
-            event.encapsulation.append(f'Matter BTP v{version}')
+            event.encapsulation.append(f'Matter BTP {ver_label}')
             event.replay_mcp_call = {
                 'tool': 'cirque_execute_device_cmd',
                 'arguments': {'cmd': 'chiptool btp handshake'},
             }
-    elif att_opcode in ('0x1d', '0x1b'):  # ATT Indication / Notification
-        event.encapsulation.append('Matter BTP Indication')
+    elif att_opcode == '0x1d':  # ATT Handle Value Indication
+        if len(att_value) >= 3 and att_value[:2] in BTP_HANDSHAKE_MAGIC:
+            version = att_value[2] & 0x0F
+            event.layer = MATTER_LAYER
+            event.sublayer = 'BTP'
+            event.title = f'Matter BTP v{version} Handshake Response'
+            event.summary = f'Matter BTP handshake response protocol version {version}'
+            event.stage = 'GATT_CONNECT'
+            event.encapsulation.append(f'Matter BTP v{version}')
+        elif (
+            event.sublayer == 'BTP'
+            or str(details.get('service_uuid', '')).lower() == MATTER_BLE_SERVICE_UUID
+            or bool(details.get('btp_characteristic'))
+        ):
+            event.encapsulation.append('Matter BTP Indication')
 
     if details.get('pdu_type') == 'ADV_IND' and (
         MATTER_BLE_SERVICE_UUID in details.get('ad_service_uuids', [])
@@ -196,7 +253,12 @@ def decode_matter_message(payload: bytes) -> dict[str, Any] | None:
     flags, session_id, sec_flags, counter = struct.unpack_from('<BHBI', payload)
     if flags >> 4 or flags & 0x03 == 0x03 or sec_flags & 0x80:
         return None  # unknown version, reserved DSIZ or privacy-obfuscated
-    info: dict[str, Any] = {'session_id': session_id, 'message_counter': counter}
+    session_type = sec_flags & 0x03
+    info: dict[str, Any] = {
+        'session_id': session_id,
+        'session_type': session_type,
+        'message_counter': counter,
+    }
     pos = 8
     try:
         if flags & 0x04:
@@ -209,12 +271,17 @@ def decode_matter_message(payload: bytes) -> dict[str, Any] | None:
             info['dst_group_id'] = struct.unpack_from('<H', payload, pos)[0]
             pos += 2
         if sec_flags & 0x20:  # Message extensions
-            pos += 2 + struct.unpack_from('<H', payload, pos)[0]
-        if session_id != 0 or sec_flags & 0x03:
+            ext_len = struct.unpack_from('<H', payload, pos)[0]
+            pos += 2 + ext_len
+            if pos > len(payload):
+                info['truncated'] = True
+                return info
+        if session_id != 0 or session_type != 0:
             return info  # The exchange header is encrypted.
         ex_flags, opcode, exchange_id = struct.unpack_from('<BBH', payload, pos)
         pos += 4
         if ex_flags & 0x10:  # Vendor ID present
+            info['vendor_id'] = struct.unpack_from('<H', payload, pos)[0]
             pos += 2
         info['protocol_id'] = struct.unpack_from('<H', payload, pos)[0]
         info.update(opcode=opcode, exchange_id=exchange_id)
@@ -242,53 +309,62 @@ def _classify_matter_udp(event: FlowEvent) -> None:
         return
     details = event.details
     on_thread = event.layer == 'THREAD'
-    if not on_thread:
-        event.layer = MATTER_LAYER
-    event.sublayer = 'CASE'
-    event.stage = 'CASE_CONNECT'
-    if 'src_ip6' in details:
-        event.title = 'Matter IPv6 Operational UDP :5540'
-        event.summary = 'Matter Secure Message over IPv6 UDP :5540'
-    else:
-        event.title = 'Matter UDP :5540 Message'
-        event.summary = (
-            f'Operational Matter Message {details.get("src_ip")}:'
-            f'{details.get("src_port")} -> {details.get("dst_ip")}:'
-            f'{details.get("dst_port")}'
-        )
     if 'Matter Operational (UDP 5540)' not in event.encapsulation:
         event.encapsulation.append('Matter Operational (UDP 5540)')
     msg = decode_matter_message(_udp_payload(event))
     if msg is None:
+        if 'src_ip6' in details:
+            event.title = 'Matter IPv6 Operational UDP :5540'
+            event.summary = 'Matter Message over IPv6 UDP :5540'
+        else:
+            event.title = 'Matter UDP :5540 Message'
+            event.summary = (
+                f'Operational Matter Message {details.get("src_ip")}:'
+                f'{details.get("src_port")} -> {details.get("dst_ip")}:'
+                f'{details.get("dst_port")}'
+            )
         return
     for name, value in msg.items():
         details['matter_' + name] = value
     where = f'{event.src} -> {event.dst}'
     if 'opcode' not in msg:
         sid, ctr = msg['session_id'], msg['message_counter']
-        if msg.get('truncated') and sid == 0:
+        if msg.get('truncated') and sid == 0 and msg.get('session_type') == 0:
             event.sublayer = 'Unsecured'
             event.title = f'Matter Unsecured (truncated) M:{ctr}'
             event.summary = f'Truncated unsecured Matter message M:{ctr} {where}'
             details['dedup_key'] = f'{event.layer}:unsecured_trunc:{ctr}:{event.src}'
             return
+        # Keep the original transport layer for encrypted (undecrypted) frames so
+        # flow_visualizer does not render a false DECRYPTED badge.
         event.sublayer = 'Secure'
         event.stage = 'CLUSTER_CONTROL'
         event.title = f'Matter Secure S:{sid} M:{ctr}'
         event.summary = f'Encrypted Matter message S:{sid} M:{ctr} {where}'
         details['dedup_key'] = f'{event.layer}:secure:{sid}:{ctr}:{event.src}'
         return
+    if not on_thread:
+        event.layer = MATTER_LAYER
     proto, opcode = msg['protocol_id'], msg['opcode']
-    if proto == 0:
+    vendor_id = msg.get('vendor_id', 0)
+    if vendor_id == 0 and proto == 0:
         name = 'SecureChannel:' + SECURE_CHANNEL_OPCODES.get(
             opcode, f'0x{opcode:02x}'
         )
+        if opcode in (0x20, 0x21, 0x22, 0x23, 0x24):
+            event.sublayer, event.stage = 'PASE', 'PASE_HANDSHAKE'
+        elif opcode in (0x30, 0x31, 0x32, 0x33):
+            event.sublayer, event.stage = 'CASE', 'CASE_CONNECT'
+        elif opcode == 0x10:
+            event.sublayer = 'MRP'
+        else:
+            event.sublayer = 'SecureChannel'
+    elif vendor_id != 0:
+        name = f'Vendor 0x{vendor_id:04x} Protocol 0x{proto:04x}:0x{opcode:02x}'
+        event.sublayer = 'Vendor'
     else:
         name = f'Protocol 0x{proto:04x}:0x{opcode:02x}'
-    if any(k in name for k in ('PBKDF', 'Pake')):
-        event.sublayer, event.stage = 'PASE', 'PASE_HANDSHAKE'
-    elif 'StandaloneAck' in name:
-        event.sublayer = 'MRP'
+        event.sublayer = 'Matter'
     key = matter_message_key(
         msg['message_counter'], msg['exchange_id'], proto, opcode
     )
@@ -306,17 +382,13 @@ _ADD_NETWORK_STAGES = {
     'AddOrUpdateWiFiNetwork': 'WIFI_PROVISIONED',
     'AddOrUpdateThreadNetwork': 'THREAD_PROVISIONED',
 }
-# Fallback per-log state when matter_log_dissector is invoked directly via the
-# single-argument FLOW_DISSECTORS contract; tracks (last_line_number, stage) so
-# a re-parse starting at an earlier line resets state cleanly.
-_last_network_stage_by_log: dict[str, tuple[int | None, str]] = {}
 
 
 def _command_stage(
     command: str,
     log_file: str,
     network_stage_by_log: dict[str, str] | None = None,
-    line_number: int | None = None,
+    current_stage: str | None = None,
 ) -> str:
     if network_stage_by_log is not None:
         if command in _ADD_NETWORK_STAGES:
@@ -325,19 +397,8 @@ def _command_stage(
             return network_stage_by_log[log_file]
         return COMMAND_STAGES.get(command, 'CLUSTER_CONTROL')
 
-    prev = _last_network_stage_by_log.get(log_file)
-    if (
-        prev is not None
-        and line_number is not None
-        and prev[0] is not None
-        and line_number <= prev[0]
-    ):
-        _last_network_stage_by_log.pop(log_file, None)
-        prev = None
-    if command in _ADD_NETWORK_STAGES:
-        _last_network_stage_by_log[log_file] = (line_number, _ADD_NETWORK_STAGES[command])
-    elif command == 'ConnectNetwork' and prev is not None:
-        return prev[1]
+    if command == 'ConnectNetwork' and current_stage in _ADD_NETWORK_STAGES.values():
+        return current_stage
     return COMMAND_STAGES.get(command, 'CLUSTER_CONTROL')
 
 
@@ -346,7 +407,11 @@ def matter_log_dissector(
     *,
     network_stage_by_log: dict[str, str] | None = None,
 ) -> FlowEvent | None:
-    """Classifies container .log events that carry Matter exchange or session traffic."""
+    """Classifies container .log events that carry Matter exchange or session traffic.
+
+    Single-argument calls (`network_stage_by_log=None`) are stateless and default
+    unstaged `ConnectNetwork` entries to `THREAD_PROVISIONED`.
+    """
     details = event.details
     if 'log_file' not in details:
         return None
@@ -355,12 +420,11 @@ def matter_log_dissector(
     command = details.get('matter_command')
     if command:
         event.layer = MATTER_LAYER
-        line_no = details.get('line_number')
         event.stage = _command_stage(
             command,
             str(details['log_file']),
             network_stage_by_log=network_stage_by_log,
-            line_number=line_no if isinstance(line_no, int) else None,
+            current_stage=event.stage,
         )
         if 'Matter Interaction Model' not in event.encapsulation:
             event.encapsulation.append('Matter Interaction Model')
@@ -434,33 +498,18 @@ def matter_stage_dissector(event: FlowEvent) -> FlowEvent | None:
         event.stage = 'ADV_DISCOVERY'
         event.encapsulation.append('Matter Service 0xFFF6')
         event.details['matter_service'] = '0xFFF6'
-
-    # Enrich BTP Handshake
-    if event.sublayer == 'BTP':
-        event.layer = 'MATTER'
-        event.stage = 'GATT_CONNECT'
-        version = _recorded_btp_version(event)
-        if version is not None:
-            event.title = f'Matter BTP v{version} Handshake'
-        if not any(e.startswith('Matter BTP') for e in event.encapsulation):
-            event.encapsulation.append(
-                'Matter BTP' if version is None else f'Matter BTP v{version}'
-            )
-
     # Enrich PASE SPAKE2+
-    if 'PBKDF' in event.title or 'Pake' in event.title or 'PASE' in event.title:
+    elif 'PBKDF' in event.title or 'Pake' in event.title or 'PASE' in event.title:
         event.layer = 'MATTER'
         event.stage = 'PASE_HANDSHAKE'
         event.encapsulation.append('PASE SPAKE2+')
-
     # Enrich FailSafe
-    if 'ArmFailSafe' in event.title or 'Failsafe' in event.title:
+    elif 'ArmFailSafe' in event.title or 'Failsafe' in event.title:
         event.layer = 'MATTER'
         event.stage = 'FAILSAFE_ARMED'
         event.encapsulation.append('GeneralCommissioning')
-
     # Enrich Network Provisioning
-    if 'ThreadNetwork' in event.title:
+    elif 'ThreadNetwork' in event.title:
         event.layer = 'MATTER'
         event.stage = 'THREAD_PROVISIONED'
         event.encapsulation.append('ThreadNetworkSetup')
@@ -468,33 +517,59 @@ def matter_stage_dissector(event: FlowEvent) -> FlowEvent | None:
         event.layer = 'MATTER'
         event.stage = 'WIFI_PROVISIONED'
         event.encapsulation.append('WiFiNetworkSetup')
-
     # Enrich NOC
-    if 'NOC' in event.title or 'CSR' in event.title:
+    elif 'NOC' in event.title or 'CSR' in event.title:
         event.layer = 'MATTER'
         event.stage = 'OPERATIONAL_CERT_ISSUED'
         event.encapsulation.append('OperationalCredentials')
-
     # Enrich CASE
-    if 'CASE' in event.title or 'Sigma' in event.title:
+    elif 'CASE' in event.title or 'Sigma' in event.title:
         event.layer = 'MATTER'
         event.stage = 'CASE_CONNECT'
         event.encapsulation.append('CASE Sigma1-3')
-
     # Enrich OnOff
-    if 'OnOff' in event.title or '0x0000_0006' in event.title:
+    elif 'OnOff' in event.title or '0x0000_0006' in event.title:
         event.layer = 'MATTER'
         event.stage = 'CLUSTER_CONTROL'
         event.encapsulation.append('Cluster 0x0006')
-
+    # Enrich BTP Handshake
+    elif event.sublayer == 'BTP':
+        event.layer = 'MATTER'
+        event.stage = 'GATT_CONNECT'
+        version = _recorded_btp_version(event)
+        att_value = _hex_to_bytes(event.details.get('att_value_hex'))
+        has_handshake_magic = len(att_value) >= 3 and att_value[:2] in BTP_HANDSHAKE_MAGIC
+        has_explicit_version = False
+        for key in ('btp_version', 'version'):
+            try:
+                int(event.details[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+            has_explicit_version = True
+            break
+        is_handshake = (
+            has_handshake_magic
+            or has_explicit_version
+            or 'handshake' in (event.title or '').lower()
+        )
+        if version is not None and is_handshake:
+            is_response = (
+                str(event.details.get('att_opcode', '')).lower() == '0x1d'
+                or 'response' in (event.title or '').lower()
+            )
+            suffix = ' Response' if is_response else ''
+            event.title = f'Matter BTP {version} Handshake{suffix}'
+        if not any(e.startswith('Matter BTP') for e in event.encapsulation):
+            event.encapsulation.append(
+                'Matter BTP' if version is None else f'Matter BTP {version}'
+            )
     # Enrich Thread MLE / 802.15.4
-    if 'Thread' in event.title and event.layer != 'MATTER':
+    elif 'Thread' in event.title and event.layer != 'MATTER':
         event.layer = 'THREAD'
         event.sublayer = 'MLE'
         event.stage = 'NETWORK_CONFIG'
-
     # Enrich Wi-Fi EAPOL / mDNS
-    if 'EAPOL' in event.title or 'WPA2' in event.title:
+    elif 'EAPOL' in event.title or 'WPA2' in event.title:
         event.layer = 'WIFI'
         event.sublayer = 'EAPOL'
         event.stage = 'NETWORK_CONFIG'
@@ -515,6 +590,7 @@ def _split_addr(addr: str) -> str:
 def _parse_tbr_proxy_lines(log_path: str) -> list[FlowEvent]:
     """Turns TBR-proxy forwarding lines into relay-hop events."""
     fname = os.path.basename(log_path)
+    node_name = _infer_node_name(fname)
     events: list[FlowEvent] = []
     try:
         with open(log_path, encoding='utf-8', errors='replace') as f:
@@ -531,6 +607,7 @@ def _parse_tbr_proxy_lines(log_path: str) -> list[FlowEvent]:
         details: dict[str, Any] = {
             'log_file': fname,
             'line_number': line_no,
+            'node': node_name,
             'proxy_in': in_if,
             'proxy_out': out_if,
             'bytes': int(length),

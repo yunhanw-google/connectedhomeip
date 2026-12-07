@@ -34,8 +34,9 @@ CIRQUE_ROOT = os.path.abspath(
         SCRIPT_DIR, '..', '..', '..', '..', 'third_party', 'cirque', 'repo'
     )
 )
-if CIRQUE_ROOT not in sys.path:
-    sys.path.insert(0, CIRQUE_ROOT)
+for path in (SCRIPT_DIR, CIRQUE_ROOT):
+    if path not in sys.path:
+        sys.path.insert(0, path)
 
 from cirque.capabilities.pcapcapability import DLT_EN10MB, PcapWriter  # noqa: E402  # noqa: E402 isort:skip
 from cirque.pcap import flow_visualizer as fv  # noqa: E402  # noqa: E402 isort:skip
@@ -194,6 +195,394 @@ class MatterHeaderTest(unittest.TestCase):
             self.assertEqual(ev.details['evidence'], tier, pcap_file)
             self.assertEqual(ev.title, 'Matter BTP v4 Handshake')
 
+    def test_btp_handshake_unpacks_4bit_nibble_versions(self):
+        ev = fv.FlowEvent(
+            event_id='btp_nibble',
+            timestamp=1.0,
+            layer='BLE',
+            sublayer='ATT',
+            stage='GATT_CONNECT',
+            src='a',
+            dst='b',
+            title='ATT Write',
+            summary='',
+            details={
+                'pcap_file': 'bt_medium.pcap',
+                'att_opcode': '0x12',
+                'att_value_hex': '656c34000000f40006',
+            },
+        )
+        ev = matter_flow_plugin.matter_packet_dissector(ev)
+        self.assertEqual(ev.layer, 'MATTER')
+        self.assertEqual(ev.title, 'Matter BTP v4/v3 Handshake')
+        self.assertIn('Matter BTP v4/v3', ev.encapsulation)
+
+    def test_btp_handshake_response_on_indication_and_non_btp_ignored(self):
+        # ATT Indication (0x1d) with BTP handshake magic -> BTP Handshake Response
+        rsp = fv.FlowEvent(
+            event_id='btp_rsp',
+            timestamp=1.0,
+            layer='BLE',
+            sublayer='ATT',
+            stage='GATT_CONNECT',
+            src='b',
+            dst='a',
+            title='ATT Indication',
+            summary='',
+            details={
+                'pcap_file': 'bt_medium.pcap',
+                'att_opcode': '0x1d',
+                'att_value_hex': '656c04f40006',
+            },
+        )
+        rsp = matter_flow_plugin.matter_packet_dissector(rsp)
+        self.assertEqual(rsp.layer, 'MATTER')
+        self.assertEqual(rsp.sublayer, 'BTP')
+        self.assertEqual(rsp.title, 'Matter BTP v4 Handshake Response')
+
+        # Arbitrary non-BTP ATT Notification (0x1b) / Indication (0x1d) must not be tagged
+        for opcode in ('0x1b', '0x1d'):
+            non_btp = fv.FlowEvent(
+                event_id=f'non_btp_{opcode}',
+                timestamp=1.0,
+                layer='BLE',
+                sublayer='ATT',
+                stage='GATT_CONNECT',
+                src='b',
+                dst='a',
+                title='ATT Notify',
+                summary='',
+                details={
+                    'pcap_file': 'bt_medium.pcap',
+                    'att_opcode': opcode,
+                    'att_value_hex': '01020304',
+                },
+            )
+            non_btp = matter_flow_plugin.matter_packet_dissector(non_btp)
+            self.assertNotIn('Matter BTP Indication', non_btp.encapsulation)
+            self.assertEqual(non_btp.layer, 'BLE')
+
+    def test_decode_matter_message_extension_bounds_and_vendor_id(self):
+        # Encrypted frame with Message Extension length exceeding payload -> truncated
+        enc_bad_ext = struct.pack('<BHBIH', 0x00, 0x1234, 0x20, 42, 100) + b'\x00\x00'
+        msg = matter_flow_plugin.decode_matter_message(enc_bad_ext)
+        self.assertTrue(msg.get('truncated'))
+
+        # Unsecured frame with Vendor ID present (ex_flags=0x10), vendor_id=0x1234, protocol_id=0x0000
+        vendor_payload = (
+            struct.pack('<BHBI', 0x00, 0, 0x00, 99)
+            + struct.pack('<BBHHH', 0x10, 0x30, 7, 0x1234, 0x0000)
+        )
+        vmsg = matter_flow_plugin.decode_matter_message(vendor_payload)
+        self.assertEqual(vmsg['vendor_id'], 0x1234)
+        self.assertEqual(vmsg['protocol_id'], 0x0000)
+        ev = fv.FlowEvent(
+            event_id='vendor_udp',
+            timestamp=1.0,
+            layer='WIFI',
+            sublayer='UDP',
+            stage='NETWORK_CONFIG',
+            src='10.0.1.21',
+            dst='10.0.1.20',
+            title='UDP',
+            summary='',
+            details={
+                'pcap_file': 'wifi_medium.pcap',
+                'src_port': 45633,
+                'dst_port': 5540,
+                'udp_payload_hex': vendor_payload.hex(),
+            },
+        )
+        ev = matter_flow_plugin.matter_packet_dissector(ev)
+        self.assertNotIn('SecureChannel', ev.title)
+        self.assertIn('Vendor 0x1234', ev.title)
+
+    def test_unsecured_ack_status_report_and_encrypted_udp_classification(self):
+        # Unsecured StandaloneAck (0x10) and StatusReport (0x40) must NOT be staged as CASE_CONNECT
+        for opcode, expected_title in ((0x10, 'StandaloneAck'), (0x40, 'StatusReport')):
+            payload = (
+                struct.pack('<BHBI', 0x00, 0, 0x00, 123)
+                + struct.pack('<BBHH', 0x00, opcode, 55, 0x0000)
+            )
+            ev = fv.FlowEvent(
+                event_id=f'unsec_{opcode}',
+                timestamp=1.0,
+                layer='WIFI',
+                sublayer='UDP',
+                stage='PASE_HANDSHAKE',
+                src='10.0.1.21',
+                dst='10.0.1.20',
+                title='UDP',
+                summary='',
+                details={
+                    'pcap_file': 'wifi_medium.pcap',
+                    'src_port': 45633,
+                    'dst_port': 5540,
+                    'udp_payload_hex': payload.hex(),
+                },
+            )
+            ev = matter_flow_plugin.matter_packet_dissector(ev)
+            self.assertIn(expected_title, ev.title)
+            self.assertNotEqual(ev.stage, 'CASE_CONNECT')
+
+        # Encrypted (undecrypted) Matter Secure frame must NOT emit layer='MATTER' + evidence='wire'
+        secured = struct.pack('<BHBI', 0x00, 0xEC5C, 0x00, 77) + bytes(16)
+        enc_ev = fv.FlowEvent(
+            event_id='enc_udp',
+            timestamp=1.0,
+            layer='WIFI',
+            sublayer='UDP',
+            stage='CLUSTER_CONTROL',
+            src='10.0.1.21',
+            dst='10.0.1.20',
+            title='UDP',
+            summary='',
+            details={
+                'pcap_file': 'wifi_medium.pcap',
+                'src_port': 45633,
+                'dst_port': 5540,
+                'udp_payload_hex': secured.hex(),
+            },
+        )
+        enc_ev = matter_flow_plugin.matter_packet_dissector(enc_ev)
+        self.assertNotEqual(enc_ev.layer, 'MATTER')
+        self.assertEqual(enc_ev.sublayer, 'Secure')
+        self.assertEqual(enc_ev.title, 'Matter Secure S:60508 M:77')
+
+    def test_matter_stage_dissector_preserves_matter_layer_over_mdns(self):
+        ev = fv.FlowEvent(
+            event_id='case_mdns',
+            timestamp=1.0,
+            layer='GENERAL',
+            sublayer='GENERAL',
+            stage='GENERAL',
+            src='Controller',
+            dst='Device',
+            title='CASE Sigma1 after mDNS resolution',
+            summary='',
+            details={},
+        )
+        ev = matter_flow_plugin.matter_stage_dissector(ev)
+        self.assertEqual(ev.layer, 'MATTER')
+        self.assertEqual(ev.stage, 'CASE_CONNECT')
+
+    def test_matter_stage_dissector_preserves_btp_handshake_response(self):
+        ev = fv.FlowEvent(
+            event_id='btp_rsp_recorded',
+            timestamp=1.0,
+            layer='BLE',
+            sublayer='BTP',
+            stage='GENERAL',
+            src='Device',
+            dst='Controller',
+            title='BTP Handshake Response',
+            summary='',
+            details={
+                'att_opcode': '0x1d',
+                'att_value_hex': '656c04f40006',
+            },
+        )
+        ev = matter_flow_plugin.matter_stage_dissector(ev)
+        self.assertEqual(ev.layer, 'MATTER')
+        self.assertEqual(ev.stage, 'GATT_CONNECT')
+        self.assertEqual(ev.title, 'Matter BTP v4 Handshake Response')
+        self.assertIn('Matter BTP v4', ev.encapsulation)
+
+    def test_matter_stage_dissector_preserves_non_handshake_btp_title(self):
+        for event_id, details in (
+            ('btp_data_ind', {'att_opcode': '0x1d', 'att_value_hex': '05010203'}),
+            ('btp_data_empty', {}),
+            ('btp_data_bad_ver', {'version': 'invalid'}),
+        ):
+            ev = fv.FlowEvent(
+                event_id=event_id,
+                timestamp=1.0,
+                layer='BLE',
+                sublayer='BTP',
+                stage='GENERAL',
+                src='Device',
+                dst='Controller',
+                title='BTP v4 Data Indication',
+                summary='',
+                details=details,
+            )
+            res = matter_flow_plugin.matter_stage_dissector(ev)
+            self.assertEqual(res.layer, 'MATTER', event_id)
+            self.assertEqual(res.stage, 'GATT_CONNECT', event_id)
+            self.assertEqual(res.title, 'BTP v4 Data Indication', event_id)
+            self.assertIn('Matter BTP v4', res.encapsulation, event_id)
+
+        for event_id, title, details, expected_title in (
+            ('btp_magic', 'BTP frame', {'att_value_hex': '656c04000000'}, 'Matter BTP v4 Handshake'),
+            ('btp_explicit_ver', 'BTP frame', {'btp_version': 4}, 'Matter BTP v4 Handshake'),
+            ('btp_title_kw', 'BTP v4 Handshake', {}, 'Matter BTP v4 Handshake'),
+        ):
+            ev = fv.FlowEvent(
+                event_id=event_id,
+                timestamp=1.0,
+                layer='BLE',
+                sublayer='BTP',
+                stage='GENERAL',
+                src='Controller',
+                dst='Device',
+                title=title,
+                summary='',
+                details=details,
+            )
+            res = matter_flow_plugin.matter_stage_dissector(ev)
+            self.assertEqual(res.title, expected_title, event_id)
+
+    def test_matter_stage_dissector_preserves_commissioning_stage_on_btp(self):
+        for title, expected_stage in (
+            ('PASE Pake1 over BTP', 'PASE_HANDSHAKE'),
+            ('ArmFailSafe over BTP', 'FAILSAFE_ARMED'),
+            ('AddOrUpdateThreadNetwork', 'THREAD_PROVISIONED'),
+            ('CASE Sigma1', 'CASE_CONNECT'),
+        ):
+            ev = fv.FlowEvent(
+                event_id=f'btp_{expected_stage}',
+                timestamp=1.0,
+                layer='BLE',
+                sublayer='BTP',
+                stage='GENERAL',
+                src='Controller',
+                dst='Device',
+                title=title,
+                summary='',
+                details={},
+            )
+            res = matter_flow_plugin.matter_stage_dissector(ev)
+            self.assertEqual(res.layer, 'MATTER', title)
+            self.assertEqual(res.stage, expected_stage, title)
+            self.assertEqual(res.title, title)
+
+        # Generic BTP events mentioning Thread still map to MATTER/GATT_CONNECT before Thread MLE.
+        btp_thread = fv.FlowEvent(
+            event_id='btp_generic_thread',
+            timestamp=1.0,
+            layer='BLE',
+            sublayer='BTP',
+            stage='GENERAL',
+            src='Controller',
+            dst='Device',
+            title='Thread commissioning BTP packet',
+            summary='',
+            details={},
+        )
+        res = matter_flow_plugin.matter_stage_dissector(btp_thread)
+        self.assertEqual(res.layer, 'MATTER')
+        self.assertEqual(res.stage, 'GATT_CONNECT')
+
+    def test_btp_request_versions_stops_at_first_zero_nibble(self):
+        self.assertEqual(
+            matter_flow_plugin._btp_request_versions(bytes.fromhex('656c04560000')),
+            [4],
+        )
+        self.assertEqual(
+            matter_flow_plugin._btp_request_versions(bytes.fromhex('656c40560000')),
+            [],
+        )
+        self.assertEqual(
+            matter_flow_plugin._btp_request_versions(bytes.fromhex('656c34027800')),
+            [4, 3, 2],
+        )
+
+    def test_matter_packet_dissector_normalizes_uppercase_att_opcode(self):
+        req = fv.FlowEvent(
+            event_id='btp_req_upper',
+            timestamp=1.0,
+            layer='BLE',
+            sublayer='ATT',
+            stage='GATT_CONNECT',
+            src='a',
+            dst='b',
+            title='ATT Write',
+            summary='',
+            details={
+                'pcap_file': 'bt_medium.pcap',
+                'att_opcode': '0X12',
+                'att_value_hex': '656c04000000',
+            },
+        )
+        req = matter_flow_plugin.matter_packet_dissector(req)
+        self.assertEqual(req.title, 'Matter BTP v4 Handshake')
+
+        rsp = fv.FlowEvent(
+            event_id='btp_rsp_upper',
+            timestamp=1.0,
+            layer='BLE',
+            sublayer='ATT',
+            stage='GATT_CONNECT',
+            src='b',
+            dst='a',
+            title='ATT Indication',
+            summary='',
+            details={
+                'pcap_file': 'bt_medium.pcap',
+                'att_opcode': '0x1D',
+                'att_value_hex': '656c04f40006',
+            },
+        )
+        rsp = matter_flow_plugin.matter_packet_dissector(rsp)
+        self.assertEqual(rsp.title, 'Matter BTP v4 Handshake Response')
+
+    def test_truncated_non_unicast_session_zero_stays_secure(self):
+        # Group session type (sec_flags & 0x03 == 1) with session_id == 0 truncated in extension or header.
+        group_cases = (
+            ('group_ext', struct.pack('<BHBIH', 0x00, 0, 0x21, 11, 50) + b'\x00'),
+            ('group_src', struct.pack('<BHBI', 0x04, 0, 0x01, 12) + b'\x01\x02'),
+        )
+        for event_id, payload in group_cases:
+            msg = matter_flow_plugin.decode_matter_message(payload)
+            self.assertTrue(msg.get('truncated'), event_id)
+            self.assertEqual(msg.get('session_type'), 1, event_id)
+            ev = fv.FlowEvent(
+                event_id=event_id,
+                timestamp=1.0,
+                layer='WIFI',
+                sublayer='UDP',
+                stage='NETWORK_CONFIG',
+                src='10.0.1.21',
+                dst='10.0.1.20',
+                title='UDP',
+                summary='',
+                details={
+                    'pcap_file': 'wifi_medium.pcap',
+                    'src_port': 45633,
+                    'dst_port': 5540,
+                    'udp_payload_hex': payload.hex(),
+                },
+            )
+            ev = matter_flow_plugin.matter_packet_dissector(ev)
+            self.assertEqual(ev.sublayer, 'Secure', event_id)
+            self.assertTrue(ev.title.startswith('Matter Secure S:0 '), ev.title)
+
+        # Unicast session type (sec_flags & 0x03 == 0) with session_id == 0 truncated before exchange header.
+        unicast_trunc = struct.pack('<BHBI', 0x00, 0, 0x00, 13)
+        umsg = matter_flow_plugin.decode_matter_message(unicast_trunc)
+        self.assertTrue(umsg.get('truncated'))
+        self.assertEqual(umsg.get('session_type'), 0)
+        uev = fv.FlowEvent(
+            event_id='unicast_trunc',
+            timestamp=1.0,
+            layer='WIFI',
+            sublayer='UDP',
+            stage='NETWORK_CONFIG',
+            src='10.0.1.21',
+            dst='10.0.1.20',
+            title='UDP',
+            summary='',
+            details={
+                'pcap_file': 'wifi_medium.pcap',
+                'src_port': 45633,
+                'dst_port': 5540,
+                'udp_payload_hex': unicast_trunc.hex(),
+            },
+        )
+        uev = matter_flow_plugin.matter_packet_dissector(uev)
+        self.assertEqual(uev.sublayer, 'Unsecured')
+        self.assertEqual(uev.title, 'Matter Unsecured (truncated) M:13')
+
 
 class MatterLogTest(unittest.TestCase):
 
@@ -279,6 +668,37 @@ class MatterLogTest(unittest.TestCase):
         )
         self.assertEqual(events[0].details['matter_message_counter'], 241328646)
         self.assertEqual(events[0].details['evidence'], 'relay')
+        self.assertEqual(events[0].details['node'], 'ThreadBorderRouter (thread-diag)')
+
+    def test_tbr_proxy_deduplicated_between_node_and_thread_diag_log(self):
+        base_tbr_log = TBR_DIAG_LOG.replace('-thread-diag.log', '.log')
+        _write(os.path.join(self.temp_dir, base_tbr_log), TBR_PROXY_LINES)
+        _write(os.path.join(self.temp_dir, TBR_DIAG_LOG), TBR_PROXY_LINES)
+        events = matter_flow_plugin.parse_log_directory(self.temp_dir)
+        self.assertEqual(len(events), 2)
+        self.assertEqual({ev.details['log_file'] for ev in events}, {base_tbr_log})
+
+    def test_matter_log_dissector_has_no_global_leak_across_passes(self):
+        self.assertFalse(hasattr(matter_flow_plugin, '_last_network_stage_by_log'))
+        # Repeated single-event pass (as in flow_visualizer.merge_and_sort_flow_events)
+        # must preserve WIFI_PROVISIONED on ConnectNetwork.
+        ev = fv.FlowEvent(
+            event_id='conn',
+            timestamp=2.0,
+            layer='MATTER',
+            sublayer='IM',
+            stage='WIFI_PROVISIONED',
+            src='a',
+            dst='b',
+            title='ConnectNetwork',
+            summary='',
+            details={
+                'log_file': 'CHIPEndDevice-1791928996-aaaaaaaa.log',
+                'matter_command': 'ConnectNetwork',
+            },
+        )
+        res = matter_flow_plugin.matter_log_dissector(ev)
+        self.assertEqual(res.stage, 'WIFI_PROVISIONED')
 
 
 class CommissioningFlowEndToEndTest(unittest.TestCase):

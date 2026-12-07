@@ -16,6 +16,7 @@ limitations under the License.
 """
 
 import base64
+import binascii
 import ipaddress
 import json
 import os
@@ -25,6 +26,7 @@ import signal
 import sys
 import time
 import traceback
+import uuid
 from collections.abc import Mapping
 from enum import IntEnum
 from urllib.parse import urljoin
@@ -41,11 +43,27 @@ REQUEST_TIMEOUT_SEC = 600
 CLEANUP_TOTAL_TIMEOUT_SEC = 25
 # Minimum time reserved within CLEANUP_TOTAL_TIMEOUT_SEC for destroy_home().
 DESTROY_HOME_TIMEOUT_SEC = 10
+# Per-command timeout cap for optional teardown exports (Thread keys, Android coverage).
+OPTIONAL_CLEANUP_CMD_TIMEOUT_SEC = 15
+_COV_B64_BEGIN = "___COV_B64_BEGIN___"
+_COV_B64_END = "___COV_B64_END___"
 
 
 def gdb_prefix(gdb_cmd: str) -> str:
     """Returns gdb_cmd with a trailing space unless CIRQUE_COVERAGE=1."""
     return "" if os.environ.get("CIRQUE_COVERAGE") == "1" else f"{gdb_cmd} "
+
+
+def coverage_env_prefix() -> str:
+    """Returns a shell env prefix forwarding coverage vars when CIRQUE_COVERAGE=1."""
+    parts = []
+    if os.environ.get("CIRQUE_COVERAGE") == "1":
+        parts.append("CIRQUE_COVERAGE=1")
+        for var in ("GCOV_PREFIX", "GCOV_PREFIX_STRIP"):
+            val = os.environ.get(var)
+            if val:
+                parts.append(f"{var}={shlex.quote(val)}")
+    return f"env {' '.join(parts)} " if parts else ""
 
 
 class _RequestDeadlineExceeded(requests.exceptions.Timeout):
@@ -276,7 +294,8 @@ class CHIPVirtualHome:
                     )
                 elif any(tok in cmd for tok in (repo_dir, "out/debug", "python3", "chip-")):
                     cmd = f"{gcov_env}{cmd}"
-        self.logger.info("device: %s exec: %s", self.get_device_pretty_id(device_id), cmd)
+        if self.logger is not None:
+            self.logger.info("device: %s exec: %s", self.get_device_pretty_id(device_id), cmd)
         req_timeout = REQUEST_TIMEOUT_SEC if timeout is None else timeout
         ret = requests.get(self._build_request_url('device_cmd', [self.home_id, device_id, cmd]),
                            params={'stream': stream},
@@ -290,18 +309,22 @@ class CHIPVirtualHome:
         command_ret_code = ret_struct.get('return_code', None)
         if command_ret_code is None:
             # could be 0
-            self.logger.error("cannot get command return code")
+            if self.logger is not None:
+                self.logger.error("cannot get command return code")
             raise Exception("cannot get command return code")
-        self.logger.info("command return code: %s", ret_struct.get('return_code', 'Unknown'))
+        if self.logger is not None:
+            self.logger.info("command return code: %s", ret_struct.get('return_code', 'Unknown'))
         command_output = ret_struct.get('output', None)
         if command_output is None:
             # could be empty string
-            self.logger.error("cannot get command output")
+            if self.logger is not None:
+                self.logger.error("cannot get command output")
             raise Exception("cannot get command output")
-        if log_output:
-            self.logger.info("command output: \n%s", command_output)
-        else:
-            self.logger.info("command output: <%d bytes omitted>", len(command_output))
+        if self.logger is not None:
+            if log_output:
+                self.logger.info("command output: \n%s", command_output)
+            else:
+                self.logger.info("command output: <%d bytes omitted>", len(command_output))
         if check:
             label = check_description if check_description is not None else f"Command {cmd!r}"
             self.assertEqual(
@@ -582,7 +605,36 @@ class CHIPVirtualHome:
         self.ap_devices = [device for device in self.device_config.values()
                            if device['type'] == 'wifi_ap']
 
-    def _save_thread_network_keys(self, log_dir):
+    def _optional_cmd_timeout(self, deadline: float | None = None,
+                              cap: float = OPTIONAL_CLEANUP_CMD_TIMEOUT_SEC) -> float | None:
+        """Returns a bounded per-command timeout, or None if the deadline has expired."""
+        effective_deadline = deadline
+        if self._cleanup_deadline is not None:
+            effective_deadline = (
+                self._cleanup_deadline
+                if effective_deadline is None
+                else min(effective_deadline, self._cleanup_deadline)
+            )
+        if effective_deadline is None:
+            return cap
+        remaining = effective_deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        return min(cap, remaining)
+
+    @staticmethod
+    def _extract_sentinel_base64(raw_output: str) -> str | None:
+        """Extracts whitespace-stripped base64 strictly between standalone sentinel lines."""
+        lines = [line.rstrip("\r") for line in raw_output.splitlines()]
+        try:
+            begin_idx = lines.index(_COV_B64_BEGIN)
+            end_idx = lines.index(_COV_B64_END, begin_idx + 1)
+        except ValueError:
+            return None
+        payload = re.sub(r"[\r\n\s]+", "", "".join(lines[begin_idx + 1:end_idx]))
+        return payload or None
+
+    def _save_thread_network_keys(self, log_dir, deadline: float | None = None):
         out_dir = os.environ.get("CIRQUE_PCAP_DIR") or log_dir
         if not out_dir or not os.path.isdir(out_dir):
             return
@@ -598,8 +650,7 @@ class CHIPVirtualHome:
         if not candidates:
             return
         try:
-            from cirque.pcap.thread_keys import (DEFAULT_OT_DATASET_TLVS_HEX, DEFAULT_OT_NETWORK_KEY, THREAD_KEY_FILE,
-                                                 parse_ot_ctl_output, write_thread_key_files)
+            from cirque.pcap.thread_keys import parse_ot_ctl_output, write_thread_key_files
         except ImportError:
             return
 
@@ -608,37 +659,49 @@ class CHIPVirtualHome:
             dev_id = dev.get("id") if isinstance(dev, dict) else None
             if not dev_id:
                 continue
+            cmd_timeout = self._optional_cmd_timeout(deadline)
+            if cmd_timeout is None:
+                if self.logger is not None:
+                    self.logger.warning("Cleanup deadline reached; skipping Thread network key export")
+                return
             try:
                 res = self.execute_device_cmd(
                     dev_id,
                     'sh -c "ot-ctl dataset active -x 2>/dev/null; '
                     'ot-ctl dataset active 2>/dev/null; '
                     'ot-ctl networkkey 2>/dev/null"',
+                    timeout=cmd_timeout,
                 )
                 raw_out = res.get("output", "") if isinstance(res, dict) else ""
                 info = parse_ot_ctl_output(raw_out)
                 if info.get("network_key"):
                     parsed = info
                     break
-            except Exception:
+            except Exception as exc:
+                if self.logger is not None:
+                    self.logger.warning(
+                        "Failed to query Thread active dataset on %s: %s",
+                        self.get_device_pretty_id(dev_id),
+                        exc,
+                    )
                 continue
 
+        if not parsed.get("network_key"):
+            if self.logger is not None:
+                self.logger.warning(
+                    "Could not query active Thread network key from any candidate device; skipping key file export"
+                )
+            return
+
         try:
-            if parsed.get("network_key"):
-                write_thread_key_files(
-                    out_dir,
-                    network_key=parsed["network_key"],
-                    pan_id=parsed.get("pan_id"),
-                    ext_pan_id=parsed.get("ext_pan_id", ""),
-                    channel=parsed.get("channel"),
-                    dataset_tlvs_hex=parsed.get("dataset_tlvs_hex", ""),
-                )
-            elif not os.path.exists(os.path.join(out_dir, THREAD_KEY_FILE)):
-                write_thread_key_files(
-                    out_dir,
-                    network_key=DEFAULT_OT_NETWORK_KEY,
-                    dataset_tlvs_hex=DEFAULT_OT_DATASET_TLVS_HEX,
-                )
+            write_thread_key_files(
+                out_dir,
+                network_key=parsed["network_key"],
+                pan_id=parsed.get("pan_id"),
+                ext_pan_id=parsed.get("ext_pan_id", ""),
+                channel=parsed.get("channel"),
+                dataset_tlvs_hex=parsed.get("dataset_tlvs_hex", ""),
+            )
         except (OSError, ValueError) as exc:
             if self.logger is not None:
                 self.logger.warning("Failed to save Thread network keys: %s", exc)
@@ -653,56 +716,113 @@ class CHIPVirtualHome:
             return
         os.makedirs(log_dir, exist_ok=True)
         for pkg in packages:
-            if deadline is not None and time.monotonic() >= deadline:
+            cmd_timeout = self._optional_cmd_timeout(deadline)
+            if cmd_timeout is None:
                 break
             try:
-                req_timeout = (
-                    max(0.1, deadline - time.monotonic()) if deadline is not None else None
-                )
                 pm_res = self.execute_device_cmd(
-                    device_id, f"adb shell pm path {shlex.quote(pkg)}", timeout=req_timeout
+                    device_id, f"adb shell pm path {shlex.quote(pkg)}", timeout=cmd_timeout
                 )
                 if not (pm_res.get("output") or "").strip():
                     continue
-                if deadline is not None and time.monotonic() >= deadline:
+
+                cmd_timeout = self._optional_cmd_timeout(deadline)
+                if cmd_timeout is None:
                     break
-                req_timeout = (
-                    max(0.1, deadline - time.monotonic()) if deadline is not None else None
+                token = uuid.uuid4().hex[:12]
+                rm_inner = (
+                    "rm -f files/coverage*.ec files/coverage*.ec.tmp "
+                    "files/coverage*.profraw files/coverage*.profraw.tmp && "
+                    'for f in files/coverage*.ec files/coverage*.profraw; do '
+                    '[ ! -e "$f" ] || exit 1; done'
                 )
-                self.execute_device_cmd(
+                device_rm_cmd = f"run-as {shlex.quote(pkg)} sh -c {shlex.quote(rm_inner)}"
+                rm_res = self.execute_device_cmd(
                     device_id,
-                    f"adb shell am broadcast -a {shlex.quote(pkg)}.DUMP_COVERAGE -p {shlex.quote(pkg)}",
-                    timeout=req_timeout,
+                    f"sh -c {shlex.quote(f'adb shell {shlex.quote(device_rm_cmd)}')}",
+                    timeout=cmd_timeout,
                 )
-                if deadline is not None:
-                    sleep_time = min(1.0, max(0.0, deadline - time.monotonic()))
-                    if sleep_time > 0:
-                        time.sleep(sleep_time)
-                else:
-                    time.sleep(1.0)
-                for remote_name in ("coverage.ec", "coverage.profraw"):
-                    if deadline is not None and time.monotonic() >= deadline:
+                if str(rm_res.get("return_code", "1")) != "0":
+                    if self.logger is not None:
+                        self.logger.warning(
+                            "Could not confirm stale coverage removal for %s (return_code=%s); skipping package",
+                            pkg,
+                            rm_res.get("return_code"),
+                        )
+                    continue
+
+                cmd_timeout = self._optional_cmd_timeout(deadline)
+                if cmd_timeout is None:
+                    break
+                bcast_res = self.execute_device_cmd(
+                    device_id,
+                    f"adb shell am broadcast -a {shlex.quote(pkg)}.DUMP_COVERAGE "
+                    f"-p {shlex.quote(pkg)} --es coverage_token {shlex.quote(token)}",
+                    timeout=cmd_timeout,
+                )
+                if str(bcast_res.get("return_code", "1")) != "0":
+                    if self.logger is not None:
+                        self.logger.warning(
+                            "Coverage dump broadcast failed for %s (return_code=%s); skipping package",
+                            pkg,
+                            bcast_res.get("return_code"),
+                        )
+                    continue
+
+                sleep_budget = self._optional_cmd_timeout(deadline, cap=1.0)
+                if sleep_budget is None:
+                    break
+                if sleep_budget > 0:
+                    time.sleep(sleep_budget)
+
+                for remote_name, dest_name in (
+                    (f"coverage_{token}.ec", "coverage.ec"),
+                    (f"coverage_{token}.profraw", "coverage.profraw"),
+                ):
+                    cmd_timeout = self._optional_cmd_timeout(deadline)
+                    if cmd_timeout is None:
                         break
-                    req_timeout = (
-                        max(0.1, deadline - time.monotonic()) if deadline is not None else None
-                    )
-                    out_path = os.path.join(log_dir, f"{device_id[:8]}_{pkg}_{remote_name}")
+                    out_path = os.path.join(log_dir, f"{device_id[:8]}_{pkg}_{dest_name}")
+                    remote_test_cmd = f"run-as {shlex.quote(pkg)} test -s files/{shlex.quote(remote_name)}"
+                    remote_b64_inner = f"base64 files/{shlex.quote(remote_name)} 2>/dev/null"
+                    remote_b64_cmd = f"run-as {shlex.quote(pkg)} sh -c {shlex.quote(remote_b64_inner)}"
                     cmd = (
-                        f"adb shell run-as {shlex.quote(pkg)} test -s files/{remote_name} "
-                        f"&& adb exec-out run-as {shlex.quote(pkg)} cat files/{remote_name} | base64"
+                        f"adb shell {shlex.quote(remote_test_cmd)} 2>/dev/null "
+                        f"&& printf '%s\\n' {_COV_B64_BEGIN} "
+                        f"&& adb shell {shlex.quote(remote_b64_cmd)} 2>/dev/null "
+                        f"&& printf '%s\\n' {_COV_B64_END}"
                     )
                     res = self.execute_device_cmd(
                         device_id,
                         f"sh -c {shlex.quote(cmd)}",
                         log_output=False,
-                        timeout=req_timeout,
+                        timeout=cmd_timeout,
                     )
-                    raw_b64 = (res.get("output") or "").strip()
-                    if str(res.get("return_code", "1")) == "0" and raw_b64:
-                        data = base64.b64decode(raw_b64)
-                        if data:
-                            with open(out_path, "wb") as f:
-                                f.write(data)
+                    if str(res.get("return_code", "1")) != "0":
+                        continue
+                    payload = self._extract_sentinel_base64(res.get("output") or "")
+                    if not payload:
+                        if self.logger is not None:
+                            self.logger.warning(
+                                "Missing or empty sentinel-framed coverage payload for %s (%s); skipping",
+                                pkg,
+                                remote_name,
+                            )
+                        continue
+                    try:
+                        data = base64.b64decode(payload, validate=True)
+                    except (binascii.Error, ValueError) as exc:
+                        if self.logger is not None:
+                            self.logger.warning(
+                                "Invalid base64 coverage payload for %s (%s): %s; skipping",
+                                pkg,
+                                remote_name,
+                                exc,
+                            )
+                        continue
+                    if data:
+                        with open(out_path, "wb") as f:
+                            f.write(data)
             except Exception as exc:
                 if self.logger is not None:
                     self.logger.warning("Android coverage collection failed for %s: %s", pkg, exc)
@@ -712,21 +832,9 @@ class CHIPVirtualHome:
         log_dir = os.environ.get("DEVICE_LOG_DIR")
         if log_dir is not None and not os.path.exists(log_dir):
             os.makedirs(log_dir, exist_ok=True)
-        if log_dir is not None and deadline is None:
-            self._save_thread_network_keys(log_dir)
-            if os.environ.get("CIRQUE_COVERAGE") == "1":
-                for device in self.non_ap_devices:
-                    if device.get("type") == "android_emulator":
-                        self.collect_android_coverage(
-                            device["id"],
-                            (
-                                "com.google.chip.chiptool",
-                                "com.matter.tv.server",
-                                "com.example.contentapp",
-                                "com.chip.casting",
-                            ),
-                        )
 
+        # Save primary device logs first so a SIGTERM (_TestTerminated) during
+        # optional coverage or Thread key export never drops device logs.
         for device in self.non_ap_devices:
             if deadline is not None and time.monotonic() >= deadline:
                 if self.logger is not None:
@@ -749,6 +857,21 @@ class CHIPVirtualHome:
                 self.logger.debug("device log name: \n%s", f_name)
             with open(os.path.join(log_dir, f_name), 'wb') as fp:
                 fp.write(ret_log)
+
+        if log_dir is not None and deadline is None and self._cleanup_deadline is None:
+            self._save_thread_network_keys(log_dir)
+            if os.environ.get("CIRQUE_COVERAGE") == "1":
+                for device in self.non_ap_devices:
+                    if device.get("type") == "android_emulator":
+                        self.collect_android_coverage(
+                            device["id"],
+                            (
+                                "com.google.chip.chiptool",
+                                "com.matter.tv.server",
+                                "com.example.contentapp",
+                                "com.chip.casting",
+                            ),
+                        )
 
     def start_wpa_supplicant(self, device_id: str) -> dict:
         """Start the station's supplicant with its control socket and D-Bus API."""

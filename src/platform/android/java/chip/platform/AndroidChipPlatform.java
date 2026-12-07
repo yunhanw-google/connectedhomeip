@@ -18,37 +18,85 @@
 package chip.platform;
 
 public final class AndroidChipPlatform {
-  public static native void nativeFlushCoverageProfile(String profilePath);
+  private static final String COVERAGE_LOG_TAG = "AndroidChipPlatform";
+  private static final Object sCoverageFlushLock = new Object();
+  private static final java.util.regex.Pattern COVERAGE_TOKEN_PATTERN =
+      java.util.regex.Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
 
-  public static void flushCoverageProfile(android.content.Context context) {
-    try {
-      String[] libs = {"CHIPController", "TvCastingApp", "TvApp"};
-      for (String lib : libs) {
-        try {
-          System.loadLibrary(lib);
-        } catch (UnsatisfiedLinkError e) {
-        }
+  private static native boolean nativeFlushCoverageProfile(String profilePath);
+
+  public static boolean flushCoverageProfile(android.content.Context context) {
+    return flushCoverageProfile(context, null);
+  }
+
+  public static boolean flushCoverageProfile(android.content.Context context, String token) {
+    if (context == null) {
+      android.util.Log.w(COVERAGE_LOG_TAG, "Coverage flush skipped: null context");
+      return false;
+    }
+    if (token != null && !COVERAGE_TOKEN_PATTERN.matcher(token).matches()) {
+      android.util.Log.e(COVERAGE_LOG_TAG, "Coverage flush aborted: invalid coverage token");
+      return false;
+    }
+    java.io.File filesDir = context.getFilesDir();
+    if (filesDir == null) {
+      android.util.Log.w(COVERAGE_LOG_TAG, "Coverage flush skipped: filesDir is null");
+      return false;
+    }
+    String fileName = (token != null) ? ("coverage_" + token + ".profraw") : "coverage.profraw";
+    java.io.File tmp = new java.io.File(filesDir, fileName + ".tmp");
+    java.io.File out = new java.io.File(filesDir, fileName);
+
+    synchronized (sCoverageFlushLock) {
+      if (tmp.exists() && !tmp.delete()) {
+        android.util.Log.e(
+            COVERAGE_LOG_TAG,
+            "Coverage flush aborted: failed to remove stale temp file: " + tmp.getAbsolutePath());
+        return false;
       }
-      java.io.File tmp = new java.io.File(context.getFilesDir(), "coverage.profraw.tmp");
-      java.io.File out = new java.io.File(context.getFilesDir(), "coverage.profraw");
-      if (tmp.exists()) tmp.delete();
       if (out.exists() && !out.delete()) {
-        android.util.Log.w(
-            "AndroidChipPlatform",
-            "Failed to remove stale coverage file: " + out.getAbsolutePath());
+        android.util.Log.e(
+            COVERAGE_LOG_TAG,
+            "Coverage flush aborted: failed to remove stale coverage file: "
+                + out.getAbsolutePath());
+        return false;
       }
-      android.system.Os.setenv("LLVM_PROFILE_FILE", tmp.getAbsolutePath(), true);
-      nativeFlushCoverageProfile(tmp.getAbsolutePath());
-      if (tmp.exists() && tmp.length() > 0) {
+
+      boolean renamed = false;
+      try {
+        boolean flushed = nativeFlushCoverageProfile(tmp.getAbsolutePath());
+        if (!flushed || !tmp.exists() || tmp.length() == 0) {
+          android.util.Log.w(
+              COVERAGE_LOG_TAG,
+              "Native coverage flush did not produce profile data at " + tmp.getAbsolutePath());
+          return false;
+        }
         if (!tmp.renameTo(out)) {
           android.util.Log.e(
-              "AndroidChipPlatform",
+              COVERAGE_LOG_TAG,
               "Failed to rename " + tmp.getAbsolutePath() + " to " + out.getAbsolutePath());
-          tmp.delete();
+          return false;
+        }
+        renamed = true;
+        return true;
+      } catch (UnsatisfiedLinkError e) {
+        android.util.Log.d(
+            COVERAGE_LOG_TAG,
+            "Coverage flush skipped: no CHIP native library loaded in process",
+            e);
+        return false;
+      } catch (Throwable t) {
+        android.util.Log.w(COVERAGE_LOG_TAG, "Coverage flush failed", t);
+        return false;
+      } finally {
+        if (!renamed && tmp.exists()) {
+          if (!tmp.delete()) {
+            android.util.Log.w(
+                COVERAGE_LOG_TAG,
+                "Failed to clean up temp coverage file: " + tmp.getAbsolutePath());
+          }
         }
       }
-    } catch (Throwable t) {
-      android.util.Log.w("AndroidChipPlatform", "Coverage flush skipped", t);
     }
   }
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fnmatch
 import glob
 import json
 import logging
@@ -27,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -48,13 +50,20 @@ SUBSYSTEMS = [
     ("examples", "examples/"),
 ]
 
-EXCLUDE_PATTERNS = [
-    "*/zzz_generated/*",
-    "*/connectedhomeip/third_party/*",
-    "/usr/*",
-    "*/src/app/util/mock/*",
-    "*/tests/*",
-    "*/testing/*",
+_LCOV_IGNORE_ERRORS = [
+    "format",
+    "unsupported",
+    "inconsistent",
+    "unused",
+    "gcov",
+    "negative",
+    "version",
+    "empty",
+    "source",
+    "count",
+    "range",
+    "mismatch",
+    "corrupt",
 ]
 
 
@@ -207,7 +216,13 @@ def compute_metrics(files_stats: dict[str, dict[str, int]], chip_root: Path | No
         for name, _ in SUBSYSTEMS
     }
 
-    chip_root_str = str(chip_root.resolve()) if chip_root else ""
+    chip_root_str = os.path.normpath(str(chip_root.resolve())) if chip_root else ""
+    chip_root_prefix = (
+        chip_root_str.rstrip(os.sep) + os.sep if chip_root_str else ""
+    )
+    example_subsystems = [
+        (name, prefix) for name, prefix in SUBSYSTEMS if prefix.startswith("examples/")
+    ]
 
     for file_path, stats in files_stats.items():
         total_lf += stats["lines_found"]
@@ -215,12 +230,23 @@ def compute_metrics(files_stats: dict[str, dict[str, int]], chip_root: Path | No
         total_fnf += stats["functions_found"]
         total_fnh += stats["functions_hit"]
 
-        # Normalize relative to repo root if present
-        rel_path = file_path
-        if chip_root_str and rel_path.startswith(chip_root_str):
-            rel_path = os.path.relpath(rel_path, chip_root_str)
+        # Normalize path and strip chip_root only on a directory boundary.
+        norm_path = os.path.normpath(file_path)
+        if chip_root_prefix and norm_path.startswith(chip_root_prefix):
+            rel_path = os.path.relpath(norm_path, chip_root_str)
+        else:
+            rel_path = norm_path
+        rel_path = rel_path.replace("\\", "/")
 
-        for name, prefix in SUBSYSTEMS:
+        # Check examples/ before /src/<subsys>/ so example sources containing
+        # a nested src/ directory (e.g. examples/android/.../src/...) are
+        # attributed to the example subsystem rather than core src/.
+        candidates = (
+            example_subsystems
+            if rel_path.startswith("examples/") or "/examples/" in rel_path
+            else SUBSYSTEMS
+        )
+        for name, prefix in candidates:
             if rel_path.startswith(prefix) or f"/{prefix}" in rel_path:
                 subsystem_aggregates[name]["lines_found"] += stats["lines_found"]
                 subsystem_aggregates[name]["lines_hit"] += stats["lines_hit"]
@@ -498,24 +524,32 @@ def sanitize_lcov_out_of_range_lines(info_path: Path) -> int:
     out_lines: list[str] = []
     current_max_line: int | None = None
     removed = 0
-    block_removed = 0
+    block_da_removed = 0
     block_da_total = 0
     block_da_hit = 0
-    stripped_funcs: set = set()
+    stripped_funcs: set[str] = set()
+    block_fn_removed = 0
     block_fn_total = 0
     block_fn_hit = 0
+    block_br_removed = 0
+    block_br_total = 0
+    block_br_hit = 0
 
     for line in content.splitlines():
         stripped = line.strip()
         if stripped.startswith("SF:"):
             sf_path = stripped[3:].strip()
             current_max_line = _file_line_count(sf_path, line_count_cache)
-            block_removed = 0
+            block_da_removed = 0
             block_da_total = 0
             block_da_hit = 0
             stripped_funcs.clear()
+            block_fn_removed = 0
             block_fn_total = 0
             block_fn_hit = 0
+            block_br_removed = 0
+            block_br_total = 0
+            block_br_hit = 0
             out_lines.append(line)
         elif current_max_line is not None and stripped.startswith("DA:"):
             parts = stripped[3:].split(",")
@@ -527,7 +561,7 @@ def sanitize_lcov_out_of_range_lines(info_path: Path) -> int:
                 continue
             if lineno > current_max_line or lineno < 1:
                 removed += 1
-                block_removed += 1
+                block_da_removed += 1
                 continue
             block_da_total += 1
             if hit > 0:
@@ -547,7 +581,7 @@ def sanitize_lcov_out_of_range_lines(info_path: Path) -> int:
             if out_of_range:
                 stripped_funcs.add(func_name)
                 removed += 1
-                block_removed += 1
+                block_fn_removed += 1
                 continue
             block_fn_total += 1
             out_lines.append(line)
@@ -555,7 +589,7 @@ def sanitize_lcov_out_of_range_lines(info_path: Path) -> int:
             parts = stripped[5:].split(",", 1)
             if len(parts) > 1 and parts[1] in stripped_funcs:
                 removed += 1
-                block_removed += 1
+                block_fn_removed += 1
                 continue
             try:
                 if int(parts[0]) > 0:
@@ -564,31 +598,46 @@ def sanitize_lcov_out_of_range_lines(info_path: Path) -> int:
                 pass
             out_lines.append(line)
         elif current_max_line is not None and stripped.startswith("BRDA:"):
-            first_field = stripped[5:].split(",", 1)[0]
+            parts = stripped[5:].split(",")
             try:
-                lineno = int(first_field)
+                lineno = int(parts[0])
             except ValueError:
                 out_lines.append(line)
                 continue
             if lineno > current_max_line or lineno < 1:
                 removed += 1
-                block_removed += 1
+                block_br_removed += 1
                 continue
+            block_br_total += 1
+            if len(parts) >= 4 and parts[3] != "-":
+                with contextlib.suppress(ValueError):
+                    if int(parts[3]) > 0:
+                        block_br_hit += 1
             out_lines.append(line)
-        elif stripped.startswith("FNF:") and stripped_funcs:
+        elif stripped.startswith("FNF:") and block_fn_removed > 0:
             out_lines.append(f"FNF:{block_fn_total}")
-        elif stripped.startswith("FNH:") and stripped_funcs:
+        elif stripped.startswith("FNH:") and block_fn_removed > 0:
             out_lines.append(f"FNH:{block_fn_hit}")
-        elif stripped.startswith("LF:") and block_removed > 0:
+        elif stripped.startswith("BRF:") and block_br_removed > 0:
+            out_lines.append(f"BRF:{block_br_total}")
+        elif stripped.startswith("BRH:") and block_br_removed > 0:
+            out_lines.append(f"BRH:{block_br_hit}")
+        elif stripped.startswith("LF:") and block_da_removed > 0:
             out_lines.append(f"LF:{block_da_total}")
-        elif stripped.startswith("LH:") and block_removed > 0:
+        elif stripped.startswith("LH:") and block_da_removed > 0:
             out_lines.append(f"LH:{block_da_hit}")
         elif stripped == "end_of_record":
             current_max_line = None
-            block_removed = 0
+            block_da_removed = 0
+            block_da_total = 0
+            block_da_hit = 0
             stripped_funcs.clear()
+            block_fn_removed = 0
             block_fn_total = 0
             block_fn_hit = 0
+            block_br_removed = 0
+            block_br_total = 0
+            block_br_hit = 0
             out_lines.append(line)
         else:
             out_lines.append(line)
@@ -658,13 +707,23 @@ def _find_llvm_tool(
             sorted((Path(p) for p in glob.glob(pattern)), reverse=True)
         )
 
-    candidates = (
-        [*ndk_candidates, *host_candidates]
-        if prefer_ndk
-        else [*host_candidates, *ndk_candidates]
-    )
-    for candidate in candidates:
-        if os.access(str(candidate), os.X_OK):
+    if prefer_ndk:
+        for candidate in ndk_candidates:
+            if candidate.is_file() and os.access(str(candidate), os.X_OK):
+                return candidate
+        for candidate in host_candidates:
+            if candidate.is_file() and os.access(str(candidate), os.X_OK):
+                logger.warning(
+                    "Android NDK %s not found; falling back to host LLVM tool %s "
+                    "for Android binaries (profile version mismatch may occur)",
+                    tool_name,
+                    candidate,
+                )
+                return candidate
+        return None
+
+    for candidate in [*host_candidates, *ndk_candidates]:
+        if candidate.is_file() and os.access(str(candidate), os.X_OK):
             return candidate
     return None
 
@@ -764,9 +823,30 @@ def append_llvm_profraw_coverage(
             logger.warning(
                 "llvm-profdata batch merge timed out after %ss: %s", timeout, e
             )
-        except subprocess.CalledProcessError:
+        except subprocess.CalledProcessError as batch_err:
+            logger.warning(
+                "llvm-profdata batch merge failed (returncode=%d); "
+                "falling back to per-file validation: %s",
+                batch_err.returncode,
+                (
+                    batch_err.stderr.decode("utf-8", errors="replace").strip()
+                    if isinstance(batch_err.stderr, bytes)
+                    else (batch_err.stderr or "").strip()
+                ),
+            )
             valid_files = []
+            deadline = time.monotonic() + timeout
             for f in profraw_files:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning(
+                        "llvm-profdata per-file fallback exhausted %ss "
+                        "wall-clock budget after %d/%d file(s)",
+                        timeout,
+                        len(valid_files),
+                        len(profraw_files),
+                    )
+                    break
                 try:
                     subprocess.run(
                         [
@@ -779,30 +859,56 @@ def append_llvm_profraw_coverage(
                         ],
                         check=True,
                         capture_output=True,
-                        timeout=timeout,
+                        timeout=remaining,
                     )
                     valid_files.append(f)
-                except subprocess.SubprocessError:
-                    pass
+                except subprocess.TimeoutExpired as e:
+                    logger.warning(
+                        "Rejecting .profraw %s: llvm-profdata timed out after "
+                        "%.1fs (%s)",
+                        f,
+                        remaining,
+                        e,
+                    )
+                except subprocess.CalledProcessError as e:
+                    err_text = (
+                        e.stderr.decode("utf-8", errors="replace").strip()
+                        if isinstance(e.stderr, bytes)
+                        else (e.stderr or "").strip()
+                    )
+                    logger.warning(
+                        "Rejecting .profraw %s (returncode=%d): %s",
+                        f,
+                        e.returncode,
+                        err_text,
+                    )
             tmp_profdata.unlink(missing_ok=True)
             if valid_files:
-                try:
-                    subprocess.run(
-                        [
-                            str(llvm_profdata),
-                            "merge",
-                            "-sparse",
-                            *map(str, valid_files),
-                            "-o",
-                            str(profdata),
-                        ],
-                        check=True,
-                        capture_output=True,
-                        timeout=timeout,
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning(
+                        "llvm-profdata final merge skipped: %ss wall-clock "
+                        "budget exhausted",
+                        timeout,
                     )
-                    merged_ok = True
-                except subprocess.SubprocessError as e:
-                    logger.warning("llvm-profdata merge failed: %s", e)
+                else:
+                    try:
+                        subprocess.run(
+                            [
+                                str(llvm_profdata),
+                                "merge",
+                                "-sparse",
+                                *map(str, valid_files),
+                                "-o",
+                                str(profdata),
+                            ],
+                            check=True,
+                            capture_output=True,
+                            timeout=remaining,
+                        )
+                        merged_ok = True
+                    except subprocess.SubprocessError as e:
+                        logger.warning("llvm-profdata merge failed: %s", e)
         logger.info(
             "CIRQUE_COVERAGE_TIMINGS: llvm merge=%.2fs",
             time.monotonic() - t_merge,
@@ -874,6 +980,22 @@ def append_llvm_profraw_coverage(
     return True
 
 
+def _is_uninstrumented_class_dir(path: Path) -> bool:
+    """Returns True when path is an uninstrumented compiled classes dir."""
+    parts = path.parts
+    if "instrumented" in parts:
+        return False
+    if any(
+        fnmatch.fnmatchcase(part, "instrument*CirqueCoverageClasses")
+        for part in parts
+    ):
+        return False
+    return not any(
+        prev == "intermediates" and curr == "classes"
+        for prev, curr in zip(parts, parts[1:])
+    )
+
+
 def append_jacoco_ec_coverage(
     out_dir, output_dir, chip_root, raw_info, timeout: int | None = None
 ):
@@ -887,25 +1009,30 @@ def append_jacoco_ec_coverage(
     t_jacoco = time.monotonic()
     class_dirs = []
     for d in chip_root.glob("out/android-*/**/classes"):
-        if "/instrumented/" not in str(d):
+        if _is_uninstrumented_class_dir(d):
             class_dirs.append(str(d))
-    for d in chip_root.glob("out/android-*/**/kotlin-classes"):
-        if "/instrumented/" not in str(d):
+    for d in chip_root.glob("out/android-*/**/kotlin-classes/debug"):
+        if _is_uninstrumented_class_dir(d):
             class_dirs.append(str(d))
     for d in chip_root.glob("examples/**/classes"):
-        if "/instrumented/" not in str(d):
+        if _is_uninstrumented_class_dir(d):
             class_dirs.append(str(d))
-    for d in chip_root.glob("examples/**/kotlin-classes"):
-        if "/instrumented/" not in str(d):
+    for d in chip_root.glob("examples/**/kotlin-classes/debug"):
+        if _is_uninstrumented_class_dir(d):
             class_dirs.append(str(d))
 
     source_dirs = []
     for p in [
         "examples/android/CHIPTool/app/src/main/java",
+        "examples/android/CHIPTool/app/src/gms/java",
+        "examples/android/CHIPTool/app/src/nogms/java",
         "examples/tv-casting-app/android/App/app/src/main/java",
+        "examples/tv-casting-app/android/App/app/src/compat/java",
+        "examples/tv-app/android/App/common-api/src/main/java",
         "examples/tv-app/android/App/platform-app/src/main/java",
         "examples/tv-app/android/App/content-app/src/main/java",
         "examples/tv-casting-app/android/App/app/src/main/jni",
+        "examples/tv-casting-app/android/App/app/src/compat/jni",
         "examples/tv-app/android/java/src",
         "src/platform/android/java",
         "src/controller/java/src",
@@ -914,35 +1041,78 @@ def append_jacoco_ec_coverage(
         for d in chip_root.glob(p):
             source_dirs.append(str(d))
 
-    try:
-        subprocess.run(
-            [
-                sys.executable,
-                str(chip_root / "src/test_driver/linux-cirque/helper/jacoco_to_lcov.py"),
-                "--ec-dir",
-                str(out_dir / "profraw"),
-                "--class-dirs",
-                ",".join(class_dirs),
-                "--source-dirs",
-                ",".join(source_dirs),
-                "--output",
-                str(output_dir / "jacoco.info"),
-                "--chip-root",
-                str(chip_root),
-            ],
-            check=True,
-            timeout=timeout,
+    jacoco_cli_jar: Path | None = None
+    for search_root in (out_dir, chip_root / "out", chip_root / "examples"):
+        if not search_root.is_dir():
+            continue
+        matches = sorted(search_root.rglob("jacococli*.jar"))
+        for match in matches:
+            if match.is_file():
+                jacoco_cli_jar = match
+                break
+        if jacoco_cli_jar is not None:
+            break
+
+    if jacoco_cli_jar is None:
+        logger.warning(
+            "Skipping Android JaCoCo coverage: jacococli.jar not found under %s, %s, or %s",
+            out_dir,
+            chip_root / "out",
+            chip_root / "examples",
         )
-        with open(str(output_dir / "jacoco.info")) as f_in, open(raw_info, "a") as f_out:
-            f_out.write("\n" + f_in.read())
-        logger.info(
-            "CIRQUE_COVERAGE_TIMINGS: jacoco=%.2fs",
-            time.monotonic() - t_jacoco,
-        )
-        return True
-    except Exception as e:
-        logger.warning("Failed to generate jacoco report: %s", e)
         return False
+
+    jacoco_info = output_dir / "jacoco.info"
+    jacoco_info.unlink(missing_ok=True)
+    cmd = [
+        sys.executable,
+        str(chip_root / "src/test_driver/linux-cirque/helper/jacoco_to_lcov.py"),
+        "--ec-dir",
+        str(out_dir / "profraw"),
+        "--class-dirs",
+        ",".join(class_dirs),
+        "--source-dirs",
+        ",".join(source_dirs),
+        "--output",
+        str(jacoco_info),
+        "--chip-root",
+        str(chip_root),
+        "--timeout",
+        str(timeout),
+        "--jacoco-cli",
+        str(jacoco_cli_jar),
+    ]
+
+    try:
+        subprocess.run(cmd, check=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        logger.warning("jacoco_to_lcov timed out after %ss: %s", timeout, e)
+        return False
+    except subprocess.CalledProcessError as e:
+        logger.warning(
+            "jacoco_to_lcov failed (returncode=%d): %s", e.returncode, e
+        )
+        return False
+    except OSError as e:
+        logger.warning("Failed to invoke jacoco_to_lcov: %s", e)
+        return False
+
+    if not jacoco_info.is_file() or jacoco_info.stat().st_size == 0:
+        logger.warning(
+            "jacoco_to_lcov produced missing or empty tracefile: %s",
+            jacoco_info,
+        )
+        return False
+
+    with open(jacoco_info, encoding="utf-8") as f_in, open(
+        raw_info, "a", encoding="utf-8"
+    ) as f_out:
+        f_out.write("\n" + f_in.read())
+    logger.info(
+        "CIRQUE_COVERAGE_TIMINGS: jacoco=%.2fs",
+        time.monotonic() - t_jacoco,
+    )
+    return True
 
 
 def _clean_stale_outputs(
@@ -987,10 +1157,7 @@ def generate_coverage_report(out_dir: Path, output_dir: Path, chip_root: Path,
     filtered_info = output_dir / "lcov.info"
     html_dir = output_dir / "html"
 
-    lcov_ignore_errors = [
-        "format", "unsupported", "inconsistent", "unused", "gcov", "negative",
-        "version", "empty", "source", "count",
-    ]
+    lcov_ignore_errors = list(_LCOV_IGNORE_ERRORS)
 
     # Auto-detect gcov tool version matching compiler
     gcov_tool = detect_gcov_tool(out_dir)
@@ -1044,9 +1211,9 @@ def generate_coverage_report(out_dir: Path, output_dir: Path, chip_root: Path,
     sanitize_lcov_out_of_range_lines(raw_info)
 
     # Build anchored exclude patterns using chip_root to prevent false stripping
+    # when the repo itself is checked out under a /third_party/ path.
     exclude_patterns = [
         "*/zzz_generated/*",
-        "*/third_party/*",
         f"{chip_root}/third_party/*",
         f"{chip_root}/out/*",
         f"{out_dir}/*",
@@ -1071,9 +1238,8 @@ def generate_coverage_report(out_dir: Path, output_dir: Path, chip_root: Path,
         logger.error("lcov remove timed out after %ss: %s", timeout, e)
         raise
     except subprocess.CalledProcessError as e:
-        logger.warning("lcov remove warning: %s\nStderr: %s", e, e.stderr)
-        # If remove fails, fallback to raw_info
-        shutil.copyfile(raw_info, filtered_info)
+        logger.error("lcov remove failed: %s\nStderr: %s", e, e.stderr)
+        raise RuntimeError(f"lcov --remove failed for {raw_info}") from e
     logger.info(
         "CIRQUE_COVERAGE_TIMINGS: lcov remove=%.2fs",
         time.monotonic() - t_remove,
@@ -1137,13 +1303,20 @@ def _run_genhtml(
     ]
     if chip_root is not None:
         resolved_root = str(chip_root.resolve())
+        escaped_root = (
+            resolved_root.replace("\\", "\\\\")
+            .replace("#", "\\#")
+            .replace("$", "\\$")
+            .replace("@", "\\@")
+        )
         for ci_prefix in (
             "/__w/connectedhomeip/connectedhomeip",
             "/home/runner/work/connectedhomeip/connectedhomeip",
         ):
             if resolved_root != ci_prefix:
+                escaped_prefix = ci_prefix.replace("#", "\\#")
                 base_genhtml_cmd.extend(
-                    ["--substitute", f"s#{ci_prefix}#{resolved_root}#g"]
+                    ["--substitute", f"s#{escaped_prefix}#{escaped_root}#g"]
                 )
     genhtml_cmd = [*base_genhtml_cmd, *parallel_args]
     try:
@@ -1160,6 +1333,7 @@ def _run_genhtml(
                 res.returncode,
                 res.stderr,
             )
+            shutil.rmtree(html_dir, ignore_errors=True)
             res = run_with_supported_ignore_errors(
                 base_genhtml_cmd,
                 genhtml_ignore_errors,
@@ -1187,7 +1361,14 @@ def _write_coverage_summaries(
     chip_root: Path,
     source_desc: str,
 ) -> tuple[str, str]:
-    info_content = filtered_info.read_text(errors="replace")
+    if not filtered_info.is_file() or filtered_info.stat().st_size == 0:
+        logger.warning(
+            "::warning::Coverage tracefile is missing or empty: %s",
+            filtered_info,
+        )
+        info_content = ""
+    else:
+        info_content = filtered_info.read_text(errors="replace")
     file_stats = parse_lcov_info(info_content)
     metrics = compute_metrics(file_stats, chip_root=chip_root)
 
@@ -1232,20 +1413,7 @@ def merge_coverage_tracefiles(
     filtered_info = output_dir / "lcov.info"
     html_dir = output_dir / "html"
 
-    lcov_ignore_errors = [
-        "format",
-        "unsupported",
-        "inconsistent",
-        "unused",
-        "gcov",
-        "negative",
-        "version",
-        "empty",
-        "source",
-        "count",
-        "mismatch",
-        "corrupt",
-    ]
+    lcov_ignore_errors = list(_LCOV_IGNORE_ERRORS)
     jobs = detect_lcov_parallel_jobs()
     timeout = coverage_capture_timeout()
     parallel_args = ["--parallel", str(jobs)] if jobs else []
@@ -1256,18 +1424,39 @@ def merge_coverage_tracefiles(
     )
 
     t_merge = time.monotonic()
-    add_args = sum([["--add-tracefile", str(tf)] for tf in tracefiles], [])
-    merge_cmd = ["lcov", *add_args, "--output-file", str(filtered_info)]
-    run_with_supported_ignore_errors(
-        merge_cmd, lcov_ignore_errors, check=True, timeout=timeout
-    )
+    tmp_merged = output_dir / f".lcov.info.tmp.{os.getpid()}"
+    try:
+        with tempfile.TemporaryDirectory() as staging_dir:
+            staged_tracefiles: list[Path] = []
+            for idx, tf in enumerate(tracefiles):
+                staged = Path(staging_dir) / f"shard_{idx}.info"
+                shutil.copyfile(tf, staged)
+                canonicalize_lcov_symlinks(staged, chip_root)
+                sanitize_lcov_out_of_range_lines(staged)
+                staged_tracefiles.append(staged)
+
+            add_args = sum(
+                [["--add-tracefile", str(tf)] for tf in staged_tracefiles], []
+            )
+            merge_cmd = [
+                "lcov",
+                *add_args,
+                *parallel_args,
+                "--output-file",
+                str(tmp_merged),
+            ]
+            run_with_supported_ignore_errors(
+                merge_cmd, lcov_ignore_errors, check=True, timeout=timeout
+            )
+        canonicalize_lcov_symlinks(tmp_merged, chip_root)
+        sanitize_lcov_out_of_range_lines(tmp_merged)
+        os.replace(tmp_merged, filtered_info)
+    finally:
+        tmp_merged.unlink(missing_ok=True)
     logger.info(
         "CIRQUE_COVERAGE_TIMINGS: lcov merge=%.2fs",
         time.monotonic() - t_merge,
     )
-
-    canonicalize_lcov_symlinks(filtered_info, chip_root)
-    sanitize_lcov_out_of_range_lines(filtered_info)
 
     if os.environ.get("CIRQUE_SKIP_GENHTML", "0") == "1":
         skip_genhtml = True
@@ -1285,10 +1474,7 @@ def merge_coverage_tracefiles(
     )
 
 
-def main():
-    logging.basicConfig(
-        level=logging.INFO, format="[%(levelname)s] %(message)s"
-    )
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Cirque Code Coverage Report Generator"
     )
@@ -1321,6 +1507,14 @@ def main():
         type=Path,
         help="Merge pre-captured lcov tracefiles into output-dir",
     )
+    return parser
+
+
+def main():
+    logging.basicConfig(
+        level=logging.INFO, format="[%(levelname)s] %(message)s"
+    )
+    parser = _build_arg_parser()
 
     args = parser.parse_args()
     if args.merge_tracefiles:

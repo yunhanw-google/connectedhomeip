@@ -17,7 +17,6 @@ limitations under the License.
 import json
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -30,6 +29,7 @@ if str(_CUR_DIR) not in sys.path:
     sys.path.insert(0, str(_CUR_DIR))
 
 from helper.coverage_report import (  # noqa: E402 isort:skip
+    append_jacoco_ec_coverage,
     append_llvm_profraw_coverage,
     canonicalize_lcov_symlinks,
     parse_lcov_info,
@@ -136,7 +136,7 @@ class TestCoverageReport(unittest.TestCase):
         self.assertIn("`examples`", md)
 
     def test_compute_metrics_relative_and_unnormalized(self):
-        # Test with unnormalized paths (e.g. scripts/tests/../..)
+        # Pass unnormalized and relative paths directly to compute_metrics.
         chip_root = Path("/home/user/connectedhomeip")
         unnormalized_stats = {
             "/home/user/connectedhomeip/scripts/tests/../../"
@@ -146,33 +146,72 @@ class TestCoverageReport(unittest.TestCase):
                 "functions_found": 2,
                 "functions_hit": 1,
             },
-            "/home/user/connectedhomeip/src/transport/Session.cpp": {
+            "src/transport/Session.cpp": {
                 "lines_found": 8,
                 "lines_hit": 4,
                 "functions_found": 1,
                 "functions_hit": 1,
             },
+            # Sibling prefix must not be stripped by chip_root without trailing sep.
+            "/home/user/connectedhomeip2/other/File.cpp": {
+                "lines_found": 4,
+                "lines_hit": 2,
+                "functions_found": 1,
+                "functions_hit": 0,
+            },
         }
-        # Normalize keys as coverage_report would
-        normalized_stats = {
-            os.path.normpath(k): v for k, v in unnormalized_stats.items()
-        }
-        metrics = compute_metrics(normalized_stats, chip_root=chip_root)
-        self.assertEqual(metrics["overall"]["total_files"], 2)
+        metrics = compute_metrics(unnormalized_stats, chip_root=chip_root)
+        self.assertEqual(metrics["overall"]["total_files"], 3)
         self.assertEqual(metrics["subsystems"]["src/app"]["file_count"], 1)
         self.assertEqual(metrics["subsystems"]["src/app"]["lines_found"], 10)
         self.assertEqual(
             metrics["subsystems"]["src/transport"]["file_count"], 1
         )
+        self.assertEqual(
+            metrics["subsystems"]["src/transport"]["lines_found"], 8
+        )
+
+    def test_examples_nested_src_attribution(self):
+        chip_root = Path("/home/user/connectedhomeip")
+        stats = {
+            "/home/user/connectedhomeip/examples/android/CHIPTool/app/src/app/Main.java": {
+                "lines_found": 10,
+                "lines_hit": 7,
+                "functions_found": 2,
+                "functions_hit": 1,
+            },
+            "/home/user/connectedhomeip/examples/tv-app/android/App/src/transport/Tv.kt": {
+                "lines_found": 6,
+                "lines_hit": 3,
+                "functions_found": 1,
+                "functions_hit": 1,
+            },
+        }
+        metrics = compute_metrics(stats, chip_root=chip_root)
+        self.assertEqual(metrics["subsystems"]["examples/android"]["file_count"], 1)
+        self.assertEqual(
+            metrics["subsystems"]["examples/tv-app/android"]["file_count"], 1
+        )
+        self.assertEqual(metrics["subsystems"]["src/app"]["file_count"], 0)
+        self.assertEqual(metrics["subsystems"]["src/transport"]["file_count"], 0)
 
     def test_zero_instrumented_files_warning(self):
-        empty_stats = {}
-        metrics = compute_metrics(
-            empty_stats, chip_root=Path("/home/user/connectedhomeip")
-        )
-        self.assertEqual(metrics["overall"]["total_files"], 0)
-        self.assertEqual(metrics["overall"]["lines_found"], 0)
-        self.assertEqual(metrics["overall"]["line_coverage_pct"], 0.0)
+        from helper.coverage_report import _write_coverage_summaries  # noqa: E402 isort:skip
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = Path(tmpdir)
+            empty_info = out / "lcov.info"
+            empty_info.write_text("")
+            with self.assertLogs("helper.coverage_report", level="WARNING") as cm:
+                json_path, md_path = _write_coverage_summaries(
+                    empty_info, out, Path("/home/user/connectedhomeip"), "unit-test"
+                )
+            self.assertTrue(
+                any("0 instrumented files" in msg for msg in cm.output),
+                f"Expected 0 instrumented files warning, got: {cm.output}",
+            )
+            metrics = json.loads(Path(json_path).read_text())
+            self.assertEqual(metrics["overall"]["total_files"], 0)
+            self.assertTrue(Path(md_path).is_file())
 
     def test_detect_gcov_tool(self):
         from helper.coverage_report import detect_gcov_tool  # noqa: E402 isort:skip
@@ -281,10 +320,10 @@ class TestCoverageReport(unittest.TestCase):
             self.assertIn("FNH:1\n", sanitized)
 
     def test_default_chip_root_is_repo_root(self):
-        from helper import coverage_report  # noqa: E402 isort:skip
-        default_root = Path(coverage_report.__file__).resolve().parents[4]
-        self.assertTrue((default_root / "src").is_dir())
-        self.assertTrue((default_root / "examples").is_dir())
+        from helper.coverage_report import _build_arg_parser  # noqa: E402 isort:skip
+        args = _build_arg_parser().parse_args(["--output-dir", "/tmp/cov_out"])
+        self.assertTrue((args.chip_root / "src").is_dir())
+        self.assertTrue((args.chip_root / "examples").is_dir())
 
     def test_canonicalize_lcov_symlinks(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -368,6 +407,85 @@ class TestCoverageReport(unittest.TestCase):
             self.assertNotIn("OutOfRange", sanitized)
             self.assertIn("FNF:1\n", sanitized)
             self.assertIn("FNH:1\n", sanitized)
+
+    def test_sanitize_lcov_fn_and_brda_preserves_lf_lh_and_updates_brf_brh(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_file = Path(tmpdir) / "Branchy.cpp"
+            src_file.write_text("line1\nline2\nline3\n")
+            raw_info = Path(tmpdir) / "lcov_raw.info"
+            raw_info.write_text(
+                "TN:\n"
+                f"SF:{src_file}\n"
+                "FN:1,keepFn\n"
+                "FN:9,eofFn\n"
+                "FNDA:1,keepFn\n"
+                "FNDA:1,eofFn\n"
+                "FNF:2\n"
+                "FNH:2\n"
+                "BRDA:2,0,0,3\n"
+                "BRDA:2,0,1,0\n"
+                "BRDA:5,0,0,1\n"
+                "BRF:3\n"
+                "BRH:2\n"
+                "LF:3\n"
+                "LH:2\n"
+                "end_of_record\n"
+            )
+            removed = sanitize_lcov_out_of_range_lines(raw_info)
+            self.assertEqual(removed, 3)  # FN:9, FNDA:eofFn, BRDA:5
+            sanitized = raw_info.read_text()
+            # Removing FN/BRDA must NOT zero LF/LH when no DA was removed.
+            self.assertIn("LF:3\n", sanitized)
+            self.assertIn("LH:2\n", sanitized)
+            self.assertIn("FNF:1\n", sanitized)
+            self.assertIn("FNH:1\n", sanitized)
+            self.assertIn("BRF:2\n", sanitized)
+            self.assertIn("BRH:1\n", sanitized)
+            self.assertNotIn("BRDA:5,", sanitized)
+
+    @unittest.skipUnless(shutil.which("lcov"), "lcov not installed")
+    def test_merge_coverage_tracefiles_pre_merge_canonicalization_and_sanitization(self):
+        from helper.coverage_report import merge_coverage_tracefiles  # noqa: E402 isort:skip
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            chip_root = root / "connectedhomeip"
+            src = chip_root / "src" / "app" / "CommandSender.cpp"
+            src.parent.mkdir(parents=True)
+            src.write_text("line1\nline2\nline3\n")
+            shard_a = root / "shard_a.info"
+            shard_b = root / "shard_b.info"
+            shard_a_orig = (
+                "TN:\n"
+                "SF:/__w/connectedhomeip/connectedhomeip/src/app/CommandSender.cpp\n"
+                "DA:1,1\n"
+                "DA:2,0\n"
+                "DA:99,1\n"
+                "LF:3\n"
+                "LH:2\n"
+                "end_of_record\n"
+            )
+            shard_a.write_text(shard_a_orig)
+            shard_b.write_text(
+                "TN:\n"
+                f"SF:{src}\n"
+                "DA:1,0\n"
+                "DA:2,2\n"
+                "LF:2\n"
+                "LH:1\n"
+                "end_of_record\n"
+            )
+            json_path, _ = merge_coverage_tracefiles(
+                [shard_a, shard_b], root / "merged", chip_root, skip_genhtml=True
+            )
+            metrics = json.loads(Path(json_path).read_text())
+            self.assertEqual(metrics["overall"]["total_files"], 1)
+            self.assertEqual(metrics["overall"]["lines_found"], 2)
+            self.assertEqual(metrics["overall"]["lines_hit"], 2)
+            # Caller's input shard must not be mutated in place.
+            self.assertEqual(shard_a.read_text(), shard_a_orig)
+            merged_text = (root / "merged" / "lcov.info").read_text()
+            self.assertNotIn("DA:99,", merged_text)
+            self.assertNotIn("/__w/", merged_text)
 
     def test_merge_coverage_tracefiles_validation_errors(self):
         from helper.coverage_report import merge_coverage_tracefiles  # noqa: E402 isort:skip
@@ -569,6 +687,66 @@ class TestAppendLlvmProfrawCoverage(unittest.TestCase):
         self.assertTrue(recorded_timeouts)
         self.assertTrue(all(t == 123 for t in recorded_timeouts))
 
+    def test_host_llvm_fallback_logs_warning_for_android(self):
+        from helper.coverage_report import _find_llvm_tool  # noqa: E402 isort:skip
+        # Also verify an executable directory is not mistaken for a tool file.
+        fake_ndk = Path(self._tmp.name) / "fake_ndk"
+        fake_dir = fake_ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-cov"
+        fake_dir.mkdir(parents=True)
+        with (
+            mock.patch.dict(os.environ, {"ANDROID_NDK_ROOT": str(fake_ndk)}),
+            mock.patch("helper.coverage_report.glob.glob", return_value=[]),
+            self.assertLogs("helper.coverage_report", level="WARNING") as cm,
+        ):
+            found = _find_llvm_tool("llvm-cov", self.chip_root, prefer_ndk=True)
+        self.assertIsNotNone(found)
+        self.assertTrue(found.is_file())
+        self.assertTrue(
+            any("falling back to host LLVM" in msg for msg in cm.output),
+            f"Expected host-LLVM fallback warning, got: {cm.output}",
+        )
+
+    def test_partial_profraw_failure_logs_stderr_and_enforces_deadline(self):
+        good = self._write("out/debug/profraw/good.profraw", b"GOOD")
+        bad = self._write("out/debug/profraw/bad.profraw", b"BAD")
+        self._write(
+            "out/arm-silabs-thread/chip-silabs-lit-icd-app",
+            b"ELF __llvm_covmap",
+        )
+        bin_dir = self.chip_root / ".environment/cipd/packages/pigweed/bin"
+        (bin_dir / "llvm-profdata").write_text(
+            "#!/bin/sh\n"
+            'for a in "$@"; do\n'
+            '  case "$a" in *bad.profraw) echo "corrupt profile header" >&2; exit 2;; esac\n'
+            "done\n"
+            'while [ "$1" != "-o" ]; do shift; done\n'
+            'echo merged > "$2"\n'
+        )
+        (bin_dir / "llvm-profdata").chmod(0o755)
+
+        per_file_timeouts = []
+        real_run = subprocess.run
+
+        def _spy_run(*args, **kwargs):
+            per_file_timeouts.append(kwargs.get("timeout"))
+            return real_run(*args, **kwargs)
+
+        with (
+            mock.patch("helper.coverage_report.subprocess.run", side_effect=_spy_run),
+            self.assertLogs("helper.coverage_report", level="WARNING") as cm,
+        ):
+            ok = append_llvm_profraw_coverage(
+                self.out_dir, self.output_dir, self.chip_root, self.raw_info, timeout=30
+            )
+        self.assertTrue(ok)
+        self.assertTrue(
+            any("bad.profraw" in msg and "returncode=2" in msg and "corrupt profile header" in msg for msg in cm.output),
+            f"Expected rejected profraw warning with returncode & stderr, got: {cm.output}",
+        )
+        # Shared deadline ensures fallback timeouts are <= 30 (decreasing), never > 30.
+        self.assertTrue(all(t is not None and t <= 30 for t in per_file_timeouts))
+        self.assertTrue(good.exists() and bad.exists())
+
     @unittest.skipUnless(shutil.which("lcov"), "lcov not installed")
     def test_report_from_profraw_only_run(self):
         """A run with no .gcda files still reports the ARM32 apps."""
@@ -668,6 +846,43 @@ class TestRunWithSupportedIgnoreErrors(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("mismatch", calls[0])
 
+    def test_run_genhtml_escapes_hash_and_cleans_html_dir_before_retry(self):
+        from helper.coverage_report import _run_genhtml  # noqa: E402 isort:skip
+        chip_root = self.root / "ws#1$a@b&c" / "connectedhomeip"
+        chip_root.mkdir(parents=True)
+        html_dir = self.root / "html"
+        html_dir.mkdir()
+        stale_marker = html_dir / "partial.tmp"
+        # First call (with --parallel) writes partial.tmp and fails;
+        # second call (without --parallel) verifies partial.tmp was cleaned and writes index.html.
+        self._tool(
+            'case " $* " in *" --parallel "*)\n'
+            f'  touch "{stale_marker}"\n'
+            "  echo 'parallel crash' >&2\n"
+            "  exit 1;;\n"
+            "esac\n"
+            f'if [ -e "{stale_marker}" ]; then echo "stale not cleaned" >&2; exit 2; fi\n'
+            f'mkdir -p "{html_dir}" && echo "<html>ok</html>" > "{html_dir}/index.html"\n'
+            "exit 0\n"
+        )
+        saved_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{self.root}{os.pathsep}{saved_path}"
+        try:
+            _run_genhtml(
+                self.root / "lcov.info",
+                html_dir,
+                ["--parallel", "4"],
+                timeout=60,
+                chip_root=chip_root,
+            )
+        finally:
+            os.environ["PATH"] = saved_path
+        self.assertTrue((html_dir / "index.html").is_file())
+        self.assertFalse(stale_marker.exists())
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertIn(r"ws\#1\$a\@b&c", calls[0])
+
 
 class TestLcovParallelDetection(unittest.TestCase):
     """Verifies lcov --parallel feature detection and overrides."""
@@ -765,14 +980,91 @@ class TestGenerateCoverageReportRealLcov(unittest.TestCase):
             stale_html = root / "cov" / "html" / "index.html"
             stale_html.parent.mkdir(parents=True)
             stale_html.write_text("<html>stale</html>")
-            with mock.patch.dict(
-                os.environ,
-                {"CIRQUE_GCOV_TOOL": "gcov", "CIRQUE_SKIP_GENHTML": "1"},
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"CIRQUE_GCOV_TOOL": "gcov", "CIRQUE_SKIP_GENHTML": "1"},
+                ),
+                mock.patch("helper.coverage_report._run_genhtml") as mock_genhtml,
             ):
-                generate_coverage_report(
-                    build, root / "cov", root, skip_genhtml=False)
+                json_path, md_path = generate_coverage_report(
+                    build, root / "cov", root, skip_genhtml=False
+                )
+            mock_genhtml.assert_not_called()
             self.assertFalse((root / "cov" / "html").exists())
             self.assertFalse((root / "cov" / "lcov_raw.info").exists())
+            self.assertTrue((root / "cov" / "lcov.info").is_file())
+            self.assertTrue(Path(json_path).is_file())
+            self.assertTrue(Path(md_path).is_file())
+            metrics = json.loads(Path(json_path).read_text())
+            self.assertGreaterEqual(metrics["overall"]["total_files"], 1)
+
+    def test_third_party_checkout_root_preserves_repo_sources_real_lcov(self):
+        from helper.coverage_report import generate_coverage_report  # noqa: E402 isort:skip
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "third_party" / "connectedhomeip"
+            build = root / "out"
+            build.mkdir(parents=True)
+            app_src = root / "src" / "app" / "hello.c"
+            app_src.parent.mkdir(parents=True)
+            app_src.write_text(
+                "extern int ext_fn(int x);\n"
+                "int main(void) { return ext_fn(1); }\n"
+            )
+            tp_src = root / "third_party" / "ext" / "ext.c"
+            tp_src.parent.mkdir(parents=True)
+            tp_src.write_text("int ext_fn(int x) { return x - 1; }\n")
+            exe = build / "hello"
+            subprocess.run(
+                ["gcc", "--coverage", "-O0", "-o", str(exe), str(app_src), str(tp_src)],
+                cwd=build,
+                check=True,
+            )
+            subprocess.run([str(exe)], cwd=build, check=False)
+            with mock.patch.dict(os.environ, {"CIRQUE_GCOV_TOOL": "gcov"}):
+                json_path, _ = generate_coverage_report(
+                    build, root / "cov", root, skip_genhtml=True
+                )
+            info = (root / "cov" / "lcov.info").read_text()
+            self.assertIn("src/app/hello.c", info)
+            self.assertNotIn("third_party/ext/ext.c", info)
+            metrics = json.loads(Path(json_path).read_text())
+            self.assertEqual(metrics["overall"]["total_files"], 1)
+
+    def test_lcov_remove_failure_does_not_copy_raw_info(self):
+        from helper.coverage_report import generate_coverage_report  # noqa: E402 isort:skip
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            build = root / "out"
+            build.mkdir()
+            src = root / "src" / "app" / "hello.c"
+            src.parent.mkdir(parents=True)
+            src.write_text("int main(void) { return 0; }\n")
+            exe = build / "hello"
+            subprocess.run(
+                ["gcc", "--coverage", "-O0", "-o", str(exe), str(src)],
+                cwd=build,
+                check=True,
+            )
+            subprocess.run([str(exe)], cwd=build, check=False)
+
+            from helper import coverage_report as cr  # noqa: E402 isort:skip
+            real_run = cr.run_with_supported_ignore_errors
+
+            def _fail_remove(base_cmd, ignore_errors, check=True, timeout=None):
+                if "--remove" in base_cmd:
+                    raise subprocess.CalledProcessError(
+                        1, base_cmd, output="", stderr="simulated remove failure"
+                    )
+                return real_run(base_cmd, ignore_errors, check=check, timeout=timeout)
+
+            with (
+                mock.patch.dict(os.environ, {"CIRQUE_GCOV_TOOL": "gcov"}),
+                mock.patch.object(cr, "run_with_supported_ignore_errors", side_effect=_fail_remove),
+                self.assertRaises(RuntimeError),
+            ):
+                generate_coverage_report(build, root / "cov", root, skip_genhtml=True)
+            self.assertFalse((root / "cov" / "lcov.info").exists())
 
     @unittest.skipUnless(shutil.which("genhtml"), "requires genhtml")
     def test_genhtml_produces_index_html_with_out_of_range_llvm_line(self):
@@ -837,172 +1129,773 @@ class TestGenerateCoverageReportRealLcov(unittest.TestCase):
             )
 
 
-def _build_minimal_class(
-    class_name: str,
-    source_file: str,
-    method_name: str,
-    method_desc: str,
-    bytecode: bytes,
-    line_table: list[tuple[int, int]],
-) -> bytes:
-    """Builds a minimal valid JVM .class file for jacoco_to_lcov unit tests."""
-    # Constant pool (1-indexed):
-    # 1: Utf8 class_name
-    # 2: Class -> 1
-    # 3: Utf8 "java/lang/Object"
-    # 4: Class -> 3
-    # 5: Utf8 method_name
-    # 6: Utf8 method_desc
-    # 7: Utf8 "Code"
-    # 8: Utf8 "LineNumberTable"
-    # 9: Utf8 "SourceFile"
-    # 10: Utf8 source_file
-    def cp_utf8(s: str) -> bytes:
-        b = s.encode("utf-8")
-        return b"\x01" + struct.pack(">H", len(b)) + b
-
-    cp_entries = [
-        cp_utf8(class_name),
-        b"\x07" + struct.pack(">H", 1),
-        cp_utf8("java/lang/Object"),
-        b"\x07" + struct.pack(">H", 3),
-        cp_utf8(method_name),
-        cp_utf8(method_desc),
-        cp_utf8("Code"),
-        cp_utf8("LineNumberTable"),
-        cp_utf8("SourceFile"),
-        cp_utf8(source_file),
-    ]
-    lnt_body = struct.pack(">H", len(line_table)) + b"".join(
-        struct.pack(">HH", pc, ln) for pc, ln in line_table
-    )
-    lnt_attr = struct.pack(">HI", 8, len(lnt_body)) + lnt_body
-    code_body = (
-        struct.pack(">HHI", 4, 4, len(bytecode))
-        + bytecode
-        + struct.pack(">HH", 0, 1)
-        + lnt_attr
-    )
-    code_attr = struct.pack(">HI", 7, len(code_body)) + code_body
-    method_info = struct.pack(">HHHH", 0x0001, 5, 6, 1) + code_attr
-    sf_attr = struct.pack(">HIH", 9, 2, 10)
-    return (
-        struct.pack(">IHHH", 0xCAFEBABE, 0, 55, len(cp_entries) + 1)
-        + b"".join(cp_entries)
-        + struct.pack(">HHHH", 0x0021, 2, 4, 0)
-        + struct.pack(">H", 0)
-        + struct.pack(">H", 1)
-        + method_info
-        + struct.pack(">H", 1)
-        + sf_attr
-    )
-
-
-def _encode_ec_block(class_name: str, probes: list[bool]) -> bytes:
-    name_b = class_name.encode("utf-8")
-    n = len(probes)
-    varint = bytearray()
-    val = n
-    while True:
-        byte = val & 0x7F
-        val >>= 7
-        if val:
-            varint.append(byte | 0x80)
-        else:
-            varint.append(byte)
-            break
-    probe_bytes = bytearray((n + 7) // 8)
-    for i, hit in enumerate(probes):
-        if hit:
-            probe_bytes[i // 8] |= 1 << (i % 8)
-    return (
-        b"\x11"
-        + struct.pack(">qH", 12345, len(name_b))
-        + name_b
-        + bytes(varint)
-        + bytes(probe_bytes)
-    )
-
-
 class TestJacocoToLcov(unittest.TestCase):
-    """Tests JaCoCo .ec and .class parsing in helper/jacoco_to_lcov.py."""
+    """Tests per-module jacococli.jar execution and XML-to-LCOV conversion."""
 
-    def test_sipush_probe_id_ge_128(self):
-        from helper.jacoco_to_lcov import parse_class_coverage  # noqa: E402 isort:skip
-        # Probe 0x0103 (259): low byte 0x03 would collide with iconst_0 if misread.
-        # Sequence: sipush 0x0103 (0x11 0x01 0x03), iconst_1 (0x04), bastore (0x54), return (0xb1)
-        bytecode = bytes([0x11, 0x01, 0x03, 0x04, 0x54, 0xB1])
-        class_bytes = _build_minimal_class(
-            "com/example/BigClass",
-            "BigClass.java",
-            "run",
-            "()V",
-            bytecode,
-            [(0, 42)],
-        )
-        probes = [False] * 300
-        probes[259] = True
-        source_file, line_hits, method_hits = parse_class_coverage(class_bytes, probes)
-        self.assertEqual(source_file, "BigClass.java")
-        self.assertEqual(line_hits, {42: 1})
-        self.assertEqual(method_hits, {"BigClass::run()V": (42, 1)})
+    def test_find_java_binary_prefers_java_home_and_raises_when_missing(self):
+        from helper.jacoco_to_lcov import find_java_binary  # noqa: E402 isort:skip
 
-        # Verify probe 0 being True does NOT falsely credit probe 259.
-        probes_zero_only = [False] * 300
-        probes_zero_only[0] = True
-        _, line_hits_zero, method_hits_zero = parse_class_coverage(
-            class_bytes, probes_zero_only
-        )
-        self.assertEqual(line_hits_zero[42], 1)  # fallback for any(probes) with 0 matched
-        self.assertEqual(method_hits_zero["BigClass::run()V"], (42, 0))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            java_home = root / "jdk"
+            java_bin = java_home / "bin" / "java"
+            java_bin.parent.mkdir(parents=True)
+            java_bin.write_text("#!/bin/sh\nexit 0\n")
+            java_bin.chmod(0o755)
 
-    def test_zero_hit_class_emitted_when_absent_from_ec(self):
+            path_java = root / "path_bin" / "java"
+            path_java.parent.mkdir(parents=True)
+            path_java.write_text("#!/bin/sh\nexit 0\n")
+            path_java.chmod(0o755)
+
+            with (
+                mock.patch.dict(os.environ, {"JAVA_HOME": str(java_home)}),
+                mock.patch("helper.jacoco_to_lcov.shutil.which", return_value=str(path_java)),
+            ):
+                self.assertEqual(find_java_binary(), str(java_bin))
+
+            # Non-executable JAVA_HOME/bin/java falls back to PATH.
+            java_bin.chmod(0o644)
+            with (
+                mock.patch.dict(os.environ, {"JAVA_HOME": str(java_home)}),
+                mock.patch("helper.jacoco_to_lcov.shutil.which", return_value=str(path_java)),
+            ):
+                self.assertEqual(find_java_binary(), str(path_java))
+
+            # Missing both JAVA_HOME and PATH java logs an error and raises RuntimeError.
+            with (
+                mock.patch.dict(os.environ, {"JAVA_HOME": str(root / "absent")}),
+                mock.patch("helper.jacoco_to_lcov.shutil.which", return_value=None),
+                self.assertLogs("helper.jacoco_to_lcov", level="ERROR") as log_cm,
+                self.assertRaisesRegex(RuntimeError, "Java runtime not found"),
+            ):
+                find_java_binary()
+            self.assertTrue(
+                any("Java runtime not found" in entry for entry in log_cm.output),
+                f"Expected missing java error log, got: {log_cm.output}",
+            )
+
+    def test_group_class_dirs_by_module_isolates_apps_and_pairs_java_kotlin(self):
+        from helper.jacoco_to_lcov import group_class_dirs_by_module  # noqa: E402 isort:skip
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            chiptool_java = (
+                root
+                / "out"
+                / "android-x64-chip-tool"
+                / "app"
+                / "intermediates"
+                / "javac"
+                / "debug"
+                / "compileDebugJavaWithJavac"
+                / "classes"
+            )
+            chiptool_kt = (
+                root / "out" / "android-x64-chip-tool" / "app" / "tmp" / "kotlin-classes"
+            )
+            tv_platform = (
+                root
+                / "out"
+                / "android-x64-tv-app"
+                / "platform-app"
+                / "intermediates"
+                / "javac"
+                / "debug"
+                / "classes"
+            )
+            tv_content = (
+                root
+                / "out"
+                / "android-x64-tv-app"
+                / "content-app"
+                / "intermediates"
+                / "javac"
+                / "debug"
+                / "classes"
+            )
+            tv_casting = (
+                root
+                / "out"
+                / "android-x64-tv-casting-app"
+                / "app"
+                / "intermediates"
+                / "javac"
+                / "debug"
+                / "classes"
+            )
+            standalone = root / "standalone_classes"
+            missing = root / "out" / "does-not-exist" / "classes"
+            for d in (chiptool_java, chiptool_kt, tv_platform, tv_content, tv_casting, standalone):
+                d.mkdir(parents=True)
+
+            # Pass unsorted with a duplicate and a missing path.
+            grouped = group_class_dirs_by_module([
+                str(standalone),
+                str(tv_casting),
+                str(chiptool_kt),
+                str(missing),
+                str(tv_platform),
+                str(chiptool_java),
+                str(tv_content),
+                str(chiptool_java),
+            ])
+            expected = [
+                sorted([str(chiptool_java), str(chiptool_kt)]),
+                [str(tv_content)],
+                [str(tv_platform)],
+                [str(tv_casting)],
+                [str(standalone)],
+            ]
+            self.assertEqual(grouped, expected)
+
+    def test_run_jacoco_cli_per_module_staging_exclusions_deadline_and_merge(self):
+        from helper.jacoco_to_lcov import run_jacoco_cli  # noqa: E402 isort:skip
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ec_file = root / "ec" / "run.ec"
+            ec_file.parent.mkdir(parents=True)
+            ec_file.write_bytes(b"\x01\xc0\xc0\x10\x07")
+            cli_jar = root / "jacococli.jar"
+            cli_jar.write_bytes(b"PK\x03\x04")
+            src_dir = root / "src"
+            shared_java = src_dir / "com" / "example" / "Shared.java"
+            shared_java.parent.mkdir(parents=True)
+            shared_java.write_text("class Shared {}\n")
+
+            mod_a_java = root / "out" / "mod-a" / "intermediates" / "javac" / "classes"
+            mod_a_kt = root / "out" / "mod-a" / "tmp" / "kotlin-classes"
+            mod_b_java = root / "out" / "mod-b" / "intermediates" / "javac" / "classes"
+            mod_empty = root / "out" / "mod-empty" / "intermediates" / "javac" / "classes"
+            for d in (
+                mod_a_java / "com" / "example",
+                mod_a_kt / "com" / "example",
+                mod_b_java / "com" / "example",
+                mod_empty / "com" / "example",
+            ):
+                d.mkdir(parents=True)
+
+            # Eligible and duplicate relative path (mod_a_java sorts before mod_a_kt).
+            (mod_a_java / "com" / "example" / "Shared.class").write_bytes(b"FIRST")
+            (mod_a_kt / "com" / "example" / "Shared.class").write_bytes(b"SECOND")
+            (mod_a_kt / "com" / "example" / "ExtraKt.class").write_bytes(b"KT")
+            # Excluded helpers, generated classes, and jar archives.
+            for excluded in (
+                "CoverageDumpHelper.class",
+                "CoverageDumpHelper$1.class",
+                "CoverageReceiver.class",
+                "CoverageReceiver$Companion.class",
+                "R.class",
+                "R$id.class",
+                "BuildConfig.class",
+                "dependency.jar",
+            ):
+                (mod_a_java / "com" / "example" / excluded).write_bytes(b"SKIP")
+            # Module containing only excluded files must be skipped cleanly.
+            (mod_empty / "com" / "example" / "BuildConfig.class").write_bytes(b"SKIP")
+            (mod_empty / "com" / "example" / "bundle.jar").write_bytes(b"SKIP")
+            (mod_b_java / "com" / "example" / "Shared.class").write_bytes(b"MOD_B")
+
+            xml_payloads = [
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<report name="mod-a">'
+                '<package name="com/example">'
+                '<class name="com/example/Shared" sourcefilename="Shared.java">'
+                '<method name="alpha" desc="()V" line="10">'
+                '<counter type="METHOD" missed="0" covered="1"/>'
+                '</method>'
+                '<method name="beta" desc="(I)Z" line="20">'
+                '<counter type="METHOD" missed="1" covered="0"/>'
+                '</method>'
+                '</class>'
+                '<sourcefile name="Shared.java">'
+                '<line nr="10" mi="0" ci="2" mb="0" cb="0"/>'
+                '<line nr="20" mi="3" ci="0" mb="0" cb="0"/>'
+                '</sourcefile>'
+                '</package>'
+                '</report>',
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<report name="mod-b">'
+                '<package name="com/example">'
+                '<class name="com/example/Shared" sourcefilename="Shared.java">'
+                '<method name="alpha" desc="()V" line="10">'
+                '<counter type="METHOD" missed="1" covered="0"/>'
+                '</method>'
+                '<method name="beta" desc="(I)Z" line="20">'
+                '<counter type="METHOD" missed="0" covered="1"/>'
+                '</method>'
+                '</class>'
+                '<sourcefile name="Shared.java">'
+                '<line nr="10" mi="0" ci="5" mb="0" cb="0"/>'
+                '<line nr="20" mi="0" ci="1" mb="0" cb="0"/>'
+                '</sourcefile>'
+                '</package>'
+                '</report>',
+            ]
+            staged_snapshots: list[dict[str, bytes]] = []
+            seen_timeouts: list[float] = []
+
+            def _fake_run(cmd, **kwargs):
+                staged_root = Path(cmd[cmd.index("--classfiles") + 1])
+                snapshot = {
+                    str(p.relative_to(staged_root)): p.read_bytes()
+                    for p in sorted(staged_root.rglob("*"))
+                    if p.is_file()
+                }
+                staged_snapshots.append(snapshot)
+                seen_timeouts.append(kwargs["timeout"])
+                Path(cmd[cmd.index("--xml") + 1]).write_text(
+                    xml_payloads[len(staged_snapshots) - 1]
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            out_info = root / "jacoco.info"
+            clock = iter([100.0, 102.0, 110.0])
+            with (
+                mock.patch("helper.jacoco_to_lcov.find_java_binary", return_value="/jdk/bin/java"),
+                mock.patch("helper.jacoco_to_lcov.subprocess.run", side_effect=_fake_run),
+                mock.patch("helper.jacoco_to_lcov.time.monotonic", side_effect=clock),
+            ):
+                ok = run_jacoco_cli(
+                    str(cli_jar),
+                    [str(ec_file)],
+                    [str(mod_b_java), str(mod_a_kt), str(mod_empty), str(mod_a_java)],
+                    [str(src_dir)],
+                    str(out_info),
+                    str(root),
+                    timeout=30,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(len(staged_snapshots), 2)
+            self.assertEqual(
+                staged_snapshots[0],
+                {
+                    "com/example/ExtraKt.class": b"KT",
+                    "com/example/Shared.class": b"FIRST",
+                },
+            )
+            self.assertEqual(
+                staged_snapshots[1],
+                {"com/example/Shared.class": b"MOD_B"},
+            )
+            self.assertEqual(seen_timeouts, [28.0, 20.0])
+
+            expected_lcov = (
+                "TN:\n"
+                f"SF:{shared_java.resolve()}\n"
+                "FN:10,Shared.alpha()V\n"
+                "FN:20,Shared.beta(I)Z\n"
+                "FNDA:1,Shared.alpha()V\n"
+                "FNDA:1,Shared.beta(I)Z\n"
+                "FNF:2\n"
+                "FNH:2\n"
+                "DA:10,5\n"
+                "DA:20,1\n"
+                "LF:2\n"
+                "LH:2\n"
+                "end_of_record\n"
+            )
+            self.assertEqual(out_info.read_text(encoding="utf-8"), expected_lcov)
+
+            # Shared deadline exhausted before second module fails closed without writing.
+            expired_out = root / "expired.info"
+            call_count = 0
+
+            def _fake_run_once(cmd, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                Path(cmd[cmd.index("--xml") + 1]).write_text(xml_payloads[0])
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            expired_clock = iter([100.0, 105.0, 131.0])
+            with (
+                mock.patch("helper.jacoco_to_lcov.find_java_binary", return_value="/jdk/bin/java"),
+                mock.patch("helper.jacoco_to_lcov.subprocess.run", side_effect=_fake_run_once),
+                mock.patch("helper.jacoco_to_lcov.time.monotonic", side_effect=expired_clock),
+                self.assertLogs("helper.jacoco_to_lcov", level="ERROR"),
+                self.assertRaisesRegex(RuntimeError, "timed out"),
+            ):
+                run_jacoco_cli(
+                    str(cli_jar),
+                    [str(ec_file)],
+                    [str(mod_a_java), str(mod_b_java)],
+                    [str(src_dir)],
+                    str(expired_out),
+                    str(root),
+                    timeout=30,
+                )
+            self.assertEqual(call_count, 1)
+            self.assertFalse(expired_out.exists())
+
+    def test_run_jacoco_cli_omits_unresolved_sources_when_source_dirs_given(self):
+        from helper.jacoco_to_lcov import process_xml, run_jacoco_cli
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ec_file = root / "ec" / "run.ec"
+            ec_file.parent.mkdir(parents=True)
+            ec_file.write_bytes(b"\x01\xc0\xc0\x10\x07")
+            cli_jar = root / "jacococli.jar"
+            cli_jar.write_bytes(b"PK\x03\x04")
+            src_dir = root / "src"
+            real_java = src_dir / "com" / "example" / "Real.java"
+            real_java.parent.mkdir(parents=True)
+            real_java.write_text("class Real {}\n", encoding="utf-8")
+            (src_dir / "com" / "example" / "DirCollision.java").mkdir()
+            cls_dir = root / "out" / "app" / "intermediates" / "javac" / "classes"
+            (cls_dir / "com" / "example").mkdir(parents=True)
+            (cls_dir / "com" / "example" / "Real.class").write_bytes(b"\xca\xfe\xba\xbe")
+
+            xml_text = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<report name="app">'
+                '<package name="com/example">'
+                '<class name="com/example/Real" sourcefilename="Real.java">'
+                '<method name="run" desc="()V" line="3">'
+                '<counter type="METHOD" missed="0" covered="1"/>'
+                '</method>'
+                '</class>'
+                '<sourcefile name="Real.java">'
+                '<line nr="3" mi="0" ci="1" mb="0" cb="0"/>'
+                '</sourcefile>'
+                '<class name="com/example/DirCollision" sourcefilename="DirCollision.java">'
+                '<method name="noop" desc="()V" line="1">'
+                '<counter type="METHOD" missed="1" covered="0"/>'
+                '</method>'
+                '</class>'
+                '<sourcefile name="DirCollision.java">'
+                '<line nr="1" mi="1" ci="0" mb="0" cb="0"/>'
+                '</sourcefile>'
+                '</package>'
+                '<package name="com/matter/tv/server/databinding">'
+                '<class name="com/matter/tv/server/databinding/ActivityMainBinding" '
+                'sourcefilename="ActivityMainBinding.java">'
+                '<method name="inflate" desc="()V" line="7">'
+                '<counter type="METHOD" missed="1" covered="0"/>'
+                '</method>'
+                '</class>'
+                '<sourcefile name="ActivityMainBinding.java">'
+                '<line nr="7" mi="1" ci="0" mb="0" cb="0"/>'
+                '</sourcefile>'
+                '</package>'
+                '</report>'
+            )
+            xml_path = root / "report.xml"
+            xml_path.write_text(xml_text, encoding="utf-8")
+
+            def _fake_run(cmd, **kwargs):
+                Path(cmd[cmd.index("--xml") + 1]).write_text(xml_text, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            out_info = root / "jacoco.info"
+            with (
+                mock.patch("helper.jacoco_to_lcov.find_java_binary", return_value="/jdk/bin/java"),
+                mock.patch("helper.jacoco_to_lcov.subprocess.run", side_effect=_fake_run),
+            ):
+                ok = run_jacoco_cli(
+                    str(cli_jar),
+                    [str(ec_file)],
+                    [str(cls_dir)],
+                    [str(src_dir)],
+                    str(out_info),
+                    str(root),
+                )
+
+            self.assertTrue(ok)
+            lcov_text = out_info.read_text(encoding="utf-8")
+            self.assertIn(f"SF:{real_java.resolve()}\n", lcov_text)
+            self.assertIn("FN:3,Real.run()V\n", lcov_text)
+            self.assertIn("DA:3,1\n", lcov_text)
+            self.assertNotIn("ActivityMainBinding", lcov_text)
+            self.assertNotIn("DirCollision", lcov_text)
+
+            xml_out_info = root / "xml_compat.info"
+            process_xml(str(xml_path), str(xml_out_info), str(root), source_dirs=[str(src_dir)])
+            compat_text = xml_out_info.read_text(encoding="utf-8")
+            self.assertIn(f"SF:{real_java.resolve()}\n", compat_text)
+            self.assertIn("com/matter/tv/server/databinding/ActivityMainBinding.java", compat_text)
+
+    def test_process_xml_emits_method_and_line_coverage(self):
+        from helper.jacoco_to_lcov import process_xml  # noqa: E402 isort:skip
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src_dir = root / "src"
+            java_file = src_dir / "com" / "example" / "Widget.java"
+            java_file.parent.mkdir(parents=True)
+            java_file.write_text("class Widget {}\n")
+            xml_path = root / "report.xml"
+            xml_path.write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<report name="unit">'
+                '<package name="com/example">'
+                '<class name="com/example/Widget" sourcefilename="Widget.java">'
+                '<method name="start" desc="()V" line="5">'
+                '<counter type="METHOD" missed="0" covered="1"/>'
+                '</method>'
+                '<method name="stop" desc="()V" line="12">'
+                '<counter type="METHOD" missed="1" covered="0"/>'
+                '</method>'
+                '<method name="synthetic" desc="()V" line="0">'
+                '<counter type="METHOD" missed="1" covered="0"/>'
+                '</method>'
+                '</class>'
+                '<sourcefile name="Widget.java">'
+                '<line nr="5" mi="0" ci="4" mb="0" cb="0"/>'
+                '<line nr="12" mi="2" ci="0" mb="0" cb="0"/>'
+                '</sourcefile>'
+                '</package>'
+                '</report>',
+                encoding="utf-8",
+            )
+            out_info = root / "widget.info"
+            process_xml(str(xml_path), str(out_info), str(root), source_dirs=[str(src_dir)])
+            text = out_info.read_text(encoding="utf-8")
+            self.assertIn("TN:\n", text)
+            self.assertIn(f"SF:{java_file.resolve()}\n", text)
+            self.assertIn("FN:5,Widget.start()V\n", text)
+            self.assertIn("FN:12,Widget.stop()V\n", text)
+            self.assertNotIn("synthetic", text)
+            self.assertIn("FNDA:1,Widget.start()V\n", text)
+            self.assertIn("FNDA:0,Widget.stop()V\n", text)
+            self.assertIn("FNF:2\nFNH:1\n", text)
+            self.assertIn("DA:5,4\nDA:12,0\nLF:2\nLH:1\nend_of_record\n", text)
+
+            # Verify --xml CLI option produces the same tracefile cleanly.
+            cli_out = root / "widget_cli.info"
+            script = _CUR_DIR / "helper" / "jacoco_to_lcov.py"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(script),
+                    "--xml",
+                    str(xml_path),
+                    "--source-dirs",
+                    str(src_dir),
+                    "--output",
+                    str(cli_out),
+                    "--chip-root",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(cli_out.read_text(encoding="utf-8"), text)
+
+    def test_jacoco_cli_invocation_and_process_xml_source_dir_join(self):
         from helper.jacoco_to_lcov import process_ec  # noqa: E402 isort:skip
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ec_dir = root / "ec"
+            cls_dir = root / "classes"
+            src_dir = root / "examples" / "android" / "app" / "src" / "main" / "java"
+            for d in (ec_dir, cls_dir / "com" / "example", src_dir / "com" / "example"):
+                d.mkdir(parents=True)
+            (ec_dir / "a.ec").write_bytes(b"\x01\xc0\xc0\x10\x07")
+            (cls_dir / "com" / "example" / "Foo.class").write_bytes(b"\xca\xfe\xba\xbe")
+            java_file = src_dir / "com" / "example" / "Foo.java"
+            java_file.write_text("class Foo {}\n")
+            cli_jar = root / "jacococli.jar"
+            cli_jar.write_bytes(b"PK\x03\x04")
+            out_info = root / "jacoco.info"
+
+            recorded_cmds = []
+
+            def _fake_run(cmd, **kwargs):
+                recorded_cmds.append(cmd)
+                xml_idx = cmd.index("--xml") + 1
+                Path(cmd[xml_idx]).write_text(
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<report name="test">'
+                    '<package name="com/example">'
+                    '<sourcefile name="Foo.java">'
+                    '<line nr="1" mi="0" ci="3" mb="0" cb="0"/>'
+                    '<line nr="2" mi="2" ci="0" mb="0" cb="0"/>'
+                    '</sourcefile>'
+                    '</package>'
+                    '</report>'
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch("helper.jacoco_to_lcov.find_java_binary", return_value="/fake/bin/java"),
+                mock.patch("helper.jacoco_to_lcov.subprocess.run", side_effect=_fake_run),
+            ):
+                process_ec(
+                    [str(ec_dir)],
+                    [str(cls_dir)],
+                    [str(src_dir)],
+                    str(out_info),
+                    str(root),
+                    jacoco_cli=str(cli_jar),
+                    timeout=90,
+                )
+
+            self.assertEqual(len(recorded_cmds), 1)
+            self.assertEqual(
+                recorded_cmds[0][:4], ["/fake/bin/java", "-jar", str(cli_jar), "report"]
+            )
+            self.assertIn("--classfiles", recorded_cmds[0])
+            text = out_info.read_text()
+            self.assertIn(f"SF:{java_file.resolve()}\n", text)
+            self.assertIn("DA:1,3\n", text)
+            self.assertIn("DA:2,0\n", text)
+            self.assertIn("LF:2\nLH:1\n", text)
+
+    def test_append_jacoco_ec_coverage_skips_when_jacoco_cli_missing(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            out_dir = root / "run_out"
+            output_dir = root / "report_out"
+            raw_info = output_dir / "lcov_raw.info"
+            profraw_dir = out_dir / "profraw"
+            profraw_dir.mkdir(parents=True)
+            output_dir.mkdir(parents=True)
+            (profraw_dir / "run.ec").write_bytes(b"\x01\xc0\xc0\x10\x07")
+
+            with (
+                mock.patch("helper.coverage_report.subprocess.run") as run_mock,
+                self.assertLogs("helper.coverage_report", level="WARNING") as cm,
+            ):
+                appended = append_jacoco_ec_coverage(
+                    out_dir, output_dir, root, raw_info, timeout=60
+                )
+
+            self.assertFalse(appended)
+            run_mock.assert_not_called()
+            self.assertTrue(
+                any("Skipping Android JaCoCo coverage" in msg for msg in cm.output),
+                f"Expected missing jacococli.jar warning, got: {cm.output}",
+            )
+
+    def test_append_jacoco_ec_coverage_skips_transformed_intermediates_classes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            out_dir = root / "run_out"
+            output_dir = root / "report_out"
+            raw_info = output_dir / "lcov_raw.info"
+            profraw_dir = out_dir / "profraw"
+            app_dir = root / "out" / "android-x64-chip-tool" / "app"
+            agp_classes = app_dir / "intermediates" / "classes"
+            agp_jar = (
+                agp_classes
+                / "debug"
+                / "instrumentDebugCirqueCoverageClasses"
+                / "classes.jar"
+            )
+            cirque_inst_classes = (
+                app_dir / "instrumentDebugCirqueCoverageClasses" / "classes"
+            )
+            legacy_inst_classes = app_dir / "instrumented" / "classes"
+            javac_classes = (
+                app_dir
+                / "intermediates"
+                / "javac"
+                / "debug"
+                / "compileDebugJavaWithJavac"
+                / "classes"
+            )
+            kotlin_classes = app_dir / "tmp" / "kotlin-classes" / "debug"
+            kotlin_release_classes = app_dir / "tmp" / "kotlin-classes" / "release"
+            for d in (
+                profraw_dir,
+                output_dir,
+                agp_jar.parent,
+                cirque_inst_classes,
+                legacy_inst_classes,
+                javac_classes,
+                kotlin_classes,
+                kotlin_release_classes,
+            ):
+                d.mkdir(parents=True)
+            (profraw_dir / "run.ec").write_bytes(b"\x01\xc0\xc0\x10\x07")
+            (out_dir / "jacococli.jar").write_bytes(b"PK\x03\x04")
+            agp_jar.write_bytes(b"PK\x03\x04")
+
+            recorded_cmds = []
+
+            def _fake_run(cmd, **kwargs):
+                recorded_cmds.append(cmd)
+                out_idx = cmd.index("--output") + 1
+                Path(cmd[out_idx]).write_text("TN:\nend_of_record\n")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch(
+                "helper.coverage_report.subprocess.run", side_effect=_fake_run
+            ):
+                appended = append_jacoco_ec_coverage(
+                    out_dir, output_dir, root, raw_info, timeout=60
+                )
+
+            self.assertTrue(appended)
+            self.assertEqual(len(recorded_cmds), 1)
+            class_dirs_arg = recorded_cmds[0][
+                recorded_cmds[0].index("--class-dirs") + 1
+            ]
+            passed_dirs = set(class_dirs_arg.split(","))
+            self.assertIn(str(javac_classes), passed_dirs)
+            self.assertIn(str(kotlin_classes), passed_dirs)
+            self.assertNotIn(str(kotlin_release_classes), passed_dirs)
+            self.assertNotIn(str(agp_classes), passed_dirs)
+            self.assertNotIn(str(cirque_inst_classes), passed_dirs)
+            self.assertNotIn(str(legacy_inst_classes), passed_dirs)
+
+    def test_append_jacoco_ec_coverage_unlinks_stale_jacoco_info_before_run(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            out_dir = root / "run_out"
+            output_dir = root / "report_out"
+            raw_info = output_dir / "lcov_raw.info"
+            profraw_dir = out_dir / "profraw"
+            profraw_dir.mkdir(parents=True)
+            output_dir.mkdir(parents=True)
+            (profraw_dir / "run.ec").write_bytes(b"\x01\xc0\xc0\x10\x07")
+            (out_dir / "jacococli.jar").write_bytes(b"PK\x03\x04")
+            stale_info = output_dir / "jacoco.info"
+            stale_info.write_text("TN:\nSF:/stale/File.java\nend_of_record\n", encoding="utf-8")
+
+            existed_during_run = []
+
+            def _fake_run(cmd, **kwargs):
+                existed_during_run.append(stale_info.exists())
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch("helper.coverage_report.subprocess.run", side_effect=_fake_run),
+                self.assertLogs("helper.coverage_report", level="WARNING"),
+            ):
+                appended = append_jacoco_ec_coverage(
+                    out_dir, output_dir, root, raw_info, timeout=60
+                )
+
+            self.assertEqual(existed_during_run, [False])
+            self.assertFalse(appended)
+            self.assertFalse(stale_info.exists())
+            self.assertFalse(raw_info.exists())
+
+    def test_process_ec_fails_closed_when_explicit_jacoco_cli_fails(self):
+        from helper.jacoco_to_lcov import process_ec  # noqa: E402 isort:skip
+
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             ec_dir = root / "ec"
             cls_dir = root / "classes" / "com" / "example"
             src_dir = root / "src"
-            (src_dir / "com" / "example").mkdir(parents=True)
-            ec_dir.mkdir(parents=True)
-            cls_dir.mkdir(parents=True)
-
-            # Empty valid .ec file (no classes executed)
-            (ec_dir / "empty.ec").write_bytes(b"\x01\xc0\xc0\x10\x07")
-            (src_dir / "com" / "example" / "Unused.java").write_text(
-                "package com.example;\nclass Unused {}\n"
+            for d in (ec_dir, cls_dir, src_dir / "com" / "example"):
+                d.mkdir(parents=True)
+            (src_dir / "com" / "example" / "Uninst.java").write_text(
+                "class Uninst {}\n"
             )
-            bytecode = bytes([0xB1])
-            (cls_dir / "Unused.class").write_bytes(
-                _build_minimal_class(
-                    "com/example/Unused",
-                    "Unused.java",
-                    "unusedMethod",
-                    "()V",
-                    bytecode,
-                    [(0, 10), (1, 11)],
-                )
-            )
+            (ec_dir / "run.ec").write_bytes(b"\x01\xc0\xc0\x10\x07")
+            (cls_dir / "Uninst.class").write_bytes(b"\xca\xfe\xba\xbe")
+            cli_jar = root / "jacococli.jar"
+            cli_jar.write_bytes(b"PK\x03\x04")
             out_info = root / "jacoco.info"
-            process_ec([str(ec_dir)], [str(root / "classes")], [str(src_dir)], str(out_info), str(root))
-            content = out_info.read_text()
-            self.assertIn("Unused.java", content)
-            self.assertIn("DA:10,0\n", content)
-            self.assertIn("DA:11,0\n", content)
-            self.assertIn("LF:2\nLH:0\n", content)
-            self.assertIn("FNF:1\nFNH:0\n", content)
 
-    def test_truncated_ec_preserves_prior_blocks_without_crashing(self):
-        from helper.jacoco_to_lcov import read_ec  # noqa: E402 isort:skip
+            failed_proc = subprocess.CompletedProcess(
+                ["java"], 1, stdout="", stderr="Can't add different class"
+            )
+            with (
+                mock.patch(
+                    "helper.jacoco_to_lcov.find_java_binary",
+                    return_value="/fake/bin/java",
+                ),
+                mock.patch(
+                    "helper.jacoco_to_lcov.subprocess.run",
+                    return_value=failed_proc,
+                ),
+                self.assertLogs("helper.jacoco_to_lcov", level="ERROR") as cm,
+                self.assertRaisesRegex(
+                    RuntimeError, "jacococli.jar report failed"
+                ),
+            ):
+                process_ec(
+                    [str(ec_dir)],
+                    [str(root / "classes")],
+                    [str(src_dir)],
+                    str(out_info),
+                    str(root),
+                    jacoco_cli=str(cli_jar),
+                )
+
+            self.assertFalse(out_info.exists())
+            self.assertTrue(
+                any("Can't add different class" in msg for msg in cm.output),
+                f"Expected jacococli.jar stderr in error log, got: {cm.output}",
+            )
+
+    def test_process_ec_and_main_fail_closed_when_jacoco_cli_missing(self):
+        from helper.jacoco_to_lcov import process_ec  # noqa: E402 isort:skip
+
         with tempfile.TemporaryDirectory() as tmpdir:
-            ec_path = Path(tmpdir) / "truncated.ec"
-            valid_block = _encode_ec_block("com/example/Good", [True, False, True])
-            # Second block truncated right after class name length (no UTF payload)
-            truncated_second = b"\x11" + struct.pack(">qH", 99, 50) + b"com/ex"
-            ec_path.write_bytes(b"\x01\xc0\xc0\x10\x07" + valid_block + truncated_second)
-            classes = read_ec(str(ec_path))
-            self.assertIn("com/example/Good", classes)
-            self.assertEqual(classes["com/example/Good"], [True, False, True])
+            root = Path(tmpdir)
+            ec_dir = root / "ec"
+            cls_dir = root / "classes"
+            ec_dir.mkdir()
+            cls_dir.mkdir()
+            (ec_dir / "run.ec").write_bytes(b"\x01\xc0\xc0\x10\x07")
+            missing_jar = root / "missing-jacococli.jar"
+            out_info = root / "jacoco.info"
+
+            with (
+                self.assertLogs("helper.jacoco_to_lcov", level="ERROR"),
+                self.assertRaisesRegex(RuntimeError, "required"),
+            ):
+                process_ec(
+                    [str(ec_dir)],
+                    [str(cls_dir)],
+                    [],
+                    str(out_info),
+                    str(root),
+                    jacoco_cli=None,
+                )
+            self.assertFalse(out_info.exists())
+
+            with (
+                self.assertLogs("helper.jacoco_to_lcov", level="ERROR"),
+                self.assertRaisesRegex(RuntimeError, "does not exist"),
+            ):
+                process_ec(
+                    [str(ec_dir)],
+                    [str(cls_dir)],
+                    [],
+                    str(out_info),
+                    str(root),
+                    jacoco_cli=str(missing_jar),
+                )
+            self.assertFalse(out_info.exists())
+
+            script = _CUR_DIR / "helper" / "jacoco_to_lcov.py"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(script),
+                    "--ec-dir",
+                    str(ec_dir),
+                    "--class-dirs",
+                    str(cls_dir),
+                    "--output",
+                    str(out_info),
+                    "--chip-root",
+                    str(root),
+                    "--jacoco-cli",
+                    str(missing_jar),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("does not exist", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+            self.assertFalse(out_info.exists())
 
 
 if __name__ == "__main__":

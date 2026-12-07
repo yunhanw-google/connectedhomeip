@@ -20,44 +20,19 @@ package com.google.chip.chiptool
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
-import java.io.File
-import java.io.FileOutputStream
+import chip.testing.CoverageDumpHelper
 
 class CoverageReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
-    val tmpFile = File(context.filesDir, "coverage.ec.tmp")
-    val outFile = File(context.filesDir, "coverage.ec")
-    if (tmpFile.exists()) tmpFile.delete()
-    if (outFile.exists() && !outFile.delete()) {
-      Log.w("CoverageReceiver", "Failed to remove stale JaCoCo file: " + outFile.absolutePath)
-    }
-    try {
-      val rt = Class.forName("org.jacoco.agent.rt.RT")
-      val agent = rt.getMethod("getAgent").invoke(null)
-      val data =
-        agent.javaClass
-          .getMethod("getExecutionData", Boolean::class.javaPrimitiveType)
-          .invoke(agent, false) as ByteArray
-      FileOutputStream(tmpFile).use { fos -> fos.write(data) }
-      if (tmpFile.renameTo(outFile)) {
-        Log.i("CoverageReceiver", "JaCoCo coverage dumped to " + outFile.absolutePath)
-      } else {
-        Log.e(
-          "CoverageReceiver",
-          "Failed to rename JaCoCo coverage file to " + outFile.absolutePath
-        )
-        tmpFile.delete()
-      }
-    } catch (e: Throwable) {
-      Log.e("CoverageReceiver", "Failed to dump JaCoCo coverage", e)
-    }
-    try {
-      val clazz = Class.forName("chip.platform.AndroidChipPlatform")
-      clazz.getMethod("flushCoverageProfile", Context::class.java).invoke(null, context)
-      Log.i("CoverageReceiver", "Native coverage flushed.")
-    } catch (e: Throwable) {
-      Log.e("CoverageReceiver", "Failed to flush native coverage", e)
-    }
+    CoverageDumpHelper.handleDumpBroadcast(
+      context,
+      intent,
+      ALLOWED_ACTIONS,
+      /* flushNative= */ true,
+    )
+  }
+
+  private companion object {
+    val ALLOWED_ACTIONS = setOf("com.google.chip.chiptool.DUMP_COVERAGE")
   }
 }
