@@ -18,12 +18,13 @@ import argparse
 import glob
 import logging
 import os
-from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 try:
     import defusedxml.ElementTree as ET
@@ -43,6 +44,51 @@ _EXCLUDED_CLASS_PREFIXES = (
     "CoverageReceiver$",
     "R$",
 )
+_EXCLUDES_REL_PATH = os.path.join(
+    "outputs", "cirque-coverage", "cirque-coverage-excludes.txt"
+)
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compiles an Ant-style class-path glob matching cirque-coverage.gradle."""
+    parts = [r"\A"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "*" and i + 1 < n and pattern[i + 1] == "*":
+            if i + 2 < n and pattern[i + 2] == "/":
+                parts.append("(?:.*/)?")
+                i += 3
+            else:
+                parts.append(".*")
+                i += 2
+        elif c == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif c == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(c))
+            i += 1
+    parts.append(r"\Z")
+    return re.compile("".join(parts))
+
+
+def _load_module_excludes(module_root: str) -> list[str]:
+    """Loads Ant-style exclude globs emitted for a Gradle module, if present."""
+    excludes_path = os.path.join(module_root, _EXCLUDES_REL_PATH)
+    if not os.path.isfile(excludes_path):
+        return []
+    patterns: list[str] = []
+    with open(excludes_path, encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            patterns.append(line)
+    return patterns
 
 
 def find_java_binary() -> str:
@@ -71,11 +117,11 @@ def find_java_binary() -> str:
     raise RuntimeError(msg)
 
 
-def group_class_dirs_by_module(
+def _group_module_class_dirs(
     class_dirs: list[str],
     chip_root: str = "",
-) -> list[list[str]]:
-    """Groups existing class directories by their Gradle module root.
+) -> list[tuple[str, list[str]]]:
+    """Groups existing class directories under their sorted Gradle module roots.
 
     Each directory is grouped under the parent immediately before the first
     ``intermediates`` or ``tmp`` path segment (skipping ancestor segments above
@@ -88,7 +134,7 @@ def group_class_dirs_by_module(
         chip_root: Optional repository root constraining segment inspection.
 
     Returns:
-        Deterministically sorted groups of normalized existing class dirs.
+        Deterministically sorted ``(module_root, class_dirs)`` pairs.
     """
     existing = sorted(
         {os.path.normpath(d) for d in class_dirs if d and os.path.isdir(d)}
@@ -141,7 +187,23 @@ def group_class_dirs_by_module(
                     break
         groups.setdefault(module_root, []).append(norm_dir)
 
-    return [sorted(groups[key]) for key in sorted(groups)]
+    return [(key, sorted(groups[key])) for key in sorted(groups)]
+
+
+def group_class_dirs_by_module(
+    class_dirs: list[str],
+    chip_root: str = "",
+) -> list[list[str]]:
+    """Groups existing class directories by their Gradle module root.
+
+    Returns deterministically sorted groups of normalized existing class dirs.
+    """
+    return [
+        dirs
+        for _module_root, dirs in _group_module_class_dirs(
+            class_dirs, chip_root=chip_root
+        )
+    ]
 
 
 def _is_excluded_class_file(filename: str) -> bool:
@@ -153,15 +215,20 @@ def _is_excluded_class_file(filename: str) -> bool:
     )
 
 
-def _stage_module_classfiles(module_dirs: list[str], stage_dir: str) -> int:
+def _stage_module_classfiles(
+    module_dirs: list[str],
+    stage_dir: str,
+    exclude_patterns: list[re.Pattern[str]] | None = None,
+) -> int:
     """Stages loose, non-excluded ``*.class`` files for one module directory set.
 
-    Ignores ``.jar`` files and non-class entries, excludes coverage helper and
-    Android generated classes, and keeps the first sorted source when multiple
-    directories within the same module share a relative path.
+    Ignores ``.jar`` files and non-class entries, excludes coverage helper,
+    Android generated, and glob-matched classes, and keeps the first sorted
+    source when multiple directories within the same module share a relative path.
     """
     seen_rel: set[str] = set()
     staged_count = 0
+    compiled_excludes = exclude_patterns or []
     for cdir in sorted(module_dirs):
         for dirpath, dirnames, filenames in os.walk(cdir):
             dirnames.sort()
@@ -172,9 +239,12 @@ def _stage_module_classfiles(module_dirs: list[str], stage_dir: str) -> int:
                 if not os.path.isfile(src_path):
                     continue
                 rel_path = os.path.relpath(src_path, cdir)
-                if rel_path in seen_rel:
+                posix_rel = rel_path.replace(os.sep, "/").replace("\\", "/")
+                if any(pat.match(posix_rel) for pat in compiled_excludes):
                     continue
-                seen_rel.add(rel_path)
+                if posix_rel in seen_rel:
+                    continue
+                seen_rel.add(posix_rel)
                 dst_path = os.path.join(stage_dir, rel_path)
                 os.makedirs(os.path.dirname(dst_path), exist_ok=True)
                 abs_src = os.path.abspath(src_path)
@@ -366,6 +436,7 @@ def run_jacoco_cli(
     output: str,
     chip_root: str,
     timeout: int = 600,
+    exclude_patterns: list[str] | None = None,
 ) -> bool:
     """Runs ``jacococli.jar report --xml`` per Gradle module and merges to LCOV.
 
@@ -382,6 +453,9 @@ def run_jacoco_cli(
         output: Destination LCOV tracefile path.
         chip_root: Repository root directory.
         timeout: Shared wall-clock timeout in seconds across all modules.
+        exclude_patterns: Optional extra Ant-style globs of relative ``.class``
+            paths to exclude across all modules in addition to each module's
+            ``outputs/cirque-coverage/cirque-coverage-excludes.txt``.
 
     Returns:
         True if at least one module was processed and LCOV output was written;
@@ -407,19 +481,32 @@ def run_jacoco_cli(
         )
         return False
 
-    module_groups = group_class_dirs_by_module(class_dirs, chip_root=chip_root)
+    module_groups = _group_module_class_dirs(class_dirs, chip_root=chip_root)
     if not module_groups:
         logger.warning(
             "Skipping jacococli.jar: no existing class directories found"
         )
         return False
 
+    extra_excludes = [
+        _glob_to_regex(pattern) for pattern in (exclude_patterns or []) if pattern
+    ]
+
     with tempfile.TemporaryDirectory() as tmpdir:
         staged_modules: list[tuple[list[str], str]] = []
-        for idx, module_dirs in enumerate(module_groups):
+        for idx, (module_root, module_dirs) in enumerate(module_groups):
             stage_dir = os.path.join(tmpdir, f"module_{idx}")
             os.makedirs(stage_dir, exist_ok=True)
-            if _stage_module_classfiles(module_dirs, stage_dir) > 0:
+            module_excludes = [
+                _glob_to_regex(pattern)
+                for pattern in _load_module_excludes(module_root)
+            ] + extra_excludes
+            if (
+                _stage_module_classfiles(
+                    module_dirs, stage_dir, exclude_patterns=module_excludes
+                )
+                > 0
+            ):
                 staged_modules.append((module_dirs, stage_dir))
 
         if not staged_modules:
@@ -514,6 +601,7 @@ def process_ec(
     chip_root: str = "",
     jacoco_cli: str | None = None,
     timeout: int = 600,
+    exclude_patterns: list[str] | None = None,
 ) -> None:
     """Converts JaCoCo ``.ec`` execution data into an LCOV tracefile via ``jacococli.jar``.
 
@@ -525,6 +613,8 @@ def process_ec(
         chip_root: Repository root directory.
         jacoco_cli: Required path to ``jacococli.jar``.
         timeout: Shared wall-clock timeout in seconds across all module reports.
+        exclude_patterns: Optional extra Ant-style globs of relative ``.class``
+            paths to exclude across all modules.
 
     Raises:
         RuntimeError: If ``jacoco_cli`` is missing/invalid or ``jacococli.jar``
@@ -554,6 +644,7 @@ def process_ec(
         output,
         chip_root,
         timeout=timeout,
+        exclude_patterns=exclude_patterns,
     )
 
 
@@ -605,6 +696,12 @@ def main() -> None:
         help="Path to a single JaCoCo XML report to convert to LCOV",
     )
     parser.add_argument(
+        "--exclude-pattern",
+        action="append",
+        dest="exclude_patterns",
+        help="Repeatable Ant-style glob of relative .class paths to exclude",
+    )
+    parser.add_argument(
         "--timeout",
         type=int,
         default=600,
@@ -639,6 +736,7 @@ def main() -> None:
                 args.chip_root,
                 jacoco_cli=args.jacoco_cli,
                 timeout=args.timeout,
+                exclude_patterns=args.exclude_patterns,
             )
     except RuntimeError:
         sys.exit(1)

@@ -20,6 +20,7 @@ import com.android.build.api.variant.ScopedArtifacts
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Collections
 import java.util.TreeMap
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
@@ -55,6 +56,21 @@ abstract class GenerateCirqueJacocoPropertiesTask extends DefaultTask {
         File dir = outputDir.get().asFile
         dir.mkdirs()
         new File(dir, 'jacoco-agent.properties').setText('output=none\n', 'UTF-8')
+    }
+}
+
+abstract class WriteCirqueCoverageExcludesTask extends DefaultTask {
+    @Input
+    abstract ListProperty<String> getExcludePatterns()
+
+    @OutputFile
+    abstract RegularFileProperty getOutputFile()
+
+    @TaskAction
+    void writeExcludes() {
+        File out = outputFile.get().asFile
+        out.parentFile.mkdirs()
+        out.setText(excludePatterns.get().join('\n') + '\n', 'UTF-8')
     }
 }
 
@@ -161,7 +177,7 @@ abstract class InstrumentCirqueCoverageClassesTask extends DefaultTask {
             }
         }
 
-        for (Directory dir : inputDirectories.get()) {
+        for (Directory dir : inputDirectories.get().sort(false) { it.asFile.absolutePath }) {
             File root = dir.asFile
             if (!root.exists()) {
                 continue
@@ -175,13 +191,13 @@ abstract class InstrumentCirqueCoverageClassesTask extends DefaultTask {
             }
         }
 
-        for (RegularFile jarFile : inputJars.get()) {
+        for (RegularFile jarFile : inputJars.get().sort(false) { it.asFile.absolutePath }) {
             File file = jarFile.asFile
             if (!file.exists()) {
                 continue
             }
             new ZipFile(file).withCloseable { ZipFile zf ->
-                zf.entries().each { entry ->
+                Collections.list(zf.entries()).sort(false) { it.name }.each { entry ->
                     if (!entry.isDirectory()) {
                         byte[] bytes = zf.getInputStream(entry).withCloseable { it.bytes }
                         processEntry.call(entry.name, bytes)
@@ -256,9 +272,25 @@ if (enableCirqueCoverage) {
 
     def stageJacocoCliTask = tasks.register('stageCirqueJacocoCli', Copy) {
         from(configurations.named('cirqueJacocoCli'))
-        into(layout.buildDirectory.dir('outputs/cirque-coverage'))
+        into(layout.buildDirectory.dir('outputs/cirque-coverage/cli'))
         rename('.*', 'jacococli.jar')
         duplicatesStrategy = DuplicatesStrategy.FAIL
+    }
+
+    def extraExcludes = project.hasProperty('cirqueCoverageExcludes')
+        ? (project.property('cirqueCoverageExcludes') as List<String>)
+        : []
+    def allExcludes = [
+        '**/CoverageReceiver*.class',
+        '**/CoverageDumpHelper*.class',
+        '**/R.class',
+        '**/R$*.class',
+        '**/BuildConfig.class',
+    ] + extraExcludes
+
+    def writeExcludesTask = tasks.register('writeCirqueCoverageExcludes', WriteCirqueCoverageExcludesTask) {
+        excludePatterns.set(allExcludes)
+        outputFile.set(layout.buildDirectory.file('outputs/cirque-coverage/cirque-coverage-excludes.txt'))
     }
 
     androidComponents.onVariants(androidComponents.selector().withBuildType('debug')) { variant ->
@@ -272,21 +304,10 @@ if (enableCirqueCoverage) {
             { it.outputDir }
         )
 
-        def extraExcludes = project.hasProperty('cirqueCoverageExcludes')
-            ? (project.property('cirqueCoverageExcludes') as List<String>)
-            : []
-        def allExcludes = [
-            '**/CoverageReceiver*.class',
-            '**/CoverageDumpHelper*.class',
-            '**/R.class',
-            '**/R$*.class',
-            '**/BuildConfig.class',
-        ] + extraExcludes
-
         def instrumentTask = tasks.register("instrument${capName}CirqueCoverageClasses", InstrumentCirqueCoverageClassesTask) {
             jacocoCliClasspath.from(configurations.named('cirqueJacocoCli'))
             excludePatterns.set(allExcludes)
-            dependsOn(stageJacocoCliTask)
+            dependsOn(stageJacocoCliTask, writeExcludesTask)
         }
 
         variant.artifacts.forScope(ScopedArtifacts.Scope.PROJECT)

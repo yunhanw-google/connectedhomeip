@@ -1897,6 +1897,265 @@ class TestJacocoToLcov(unittest.TestCase):
             self.assertNotIn("Traceback", res.stderr)
             self.assertFalse(out_info.exists())
 
+    def test_jacoco_module_scoped_excludes_file_and_cli_exclude_pattern(self):
+        from helper import jacoco_to_lcov  # noqa: E402 isort:skip
+
+        # Ant-style glob rules mirror cirque-coverage.gradle.
+        cluster_re = jacoco_to_lcov._glob_to_regex("**/Cluster*Mapping*.class")
+        self.assertIsNotNone(cluster_re.match("ClusterReadMapping.class"))
+        self.assertIsNotNone(cluster_re.match("chip/dc/ClusterWriteMapping$1.class"))
+        self.assertIsNone(cluster_re.match("chip/Cluster/WriteMapping.class"))
+        self.assertIsNone(cluster_re.match("ClusterReadMapping.class\n"))
+        single_re = jacoco_to_lcov._glob_to_regex("com/example/Foo?.class")
+        self.assertIsNotNone(single_re.match("com/example/Foo1.class"))
+        self.assertIsNone(single_re.match("com/example/Foo12.class"))
+        self.assertIsNone(single_re.match("com/example/Foo/.class"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            ec_dir = root / "ec"
+            ec_dir.mkdir()
+            ec_file = ec_dir / "run.ec"
+            ec_file.write_bytes(b"\x01\xc0\xc0\x10\x07")
+            cli_jar = root / "jacococli.jar"
+            cli_jar.write_bytes(b"PK\x03\x04")
+
+            mod_a_root = root / "out" / "mod-a"
+            mod_b_root = root / "out" / "mod-b"
+            mod_a_cls = mod_a_root / "intermediates" / "javac" / "debug" / "classes"
+            mod_b_cls = mod_b_root / "intermediates" / "javac" / "debug" / "classes"
+            excludes_file = (
+                mod_a_root / "outputs" / "cirque-coverage" / "cirque-coverage-excludes.txt"
+            )
+            excludes_file.parent.mkdir(parents=True)
+            excludes_file.write_text(
+                "# Per-module excludes emitted by cirque-coverage.gradle\n"
+                "\n"
+                "**/Cluster*Mapping*.class\n"
+                "**/*Companion*.class\n"
+                "com/example/gen/**\n",
+                encoding="utf-8",
+            )
+            rel_classes = (
+                "com/example/Keep.class",
+                "com/example/ClusterReadMapping.class",
+                "com/example/Helper$Companion.class",
+                "com/example/gen/sub/Generated.class",
+                "com/example/CliSkippedA.class",
+                "com/example/CliSkippedB.class",
+                "com/example/BuildConfig.class",
+            )
+            for base in (mod_a_cls, mod_b_cls):
+                for rel in rel_classes:
+                    target = base / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(b"\xca\xfe\xba\xbe")
+
+            grouped = jacoco_to_lcov.group_class_dirs_by_module(
+                [str(mod_b_cls), str(mod_a_cls)], chip_root=str(root)
+            )
+            self.assertEqual(grouped, [[str(mod_a_cls)], [str(mod_b_cls)]])
+
+            staged_sets: list[set[str]] = []
+
+            def _fake_run(cmd, **kwargs):
+                staged_root = Path(cmd[cmd.index("--classfiles") + 1])
+                staged_sets.append({
+                    p.relative_to(staged_root).as_posix()
+                    for p in staged_root.rglob("*")
+                    if p.is_file()
+                })
+                Path(cmd[cmd.index("--xml") + 1]).write_text(
+                    '<?xml version="1.0" encoding="UTF-8"?><report name="m"/>',
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            out_info = root / "api.info"
+            with (
+                mock.patch("helper.jacoco_to_lcov.find_java_binary", return_value="/jdk/bin/java"),
+                mock.patch("helper.jacoco_to_lcov.subprocess.run", side_effect=_fake_run),
+            ):
+                ok = jacoco_to_lcov.run_jacoco_cli(
+                    str(cli_jar),
+                    [str(ec_file)],
+                    [str(mod_a_cls), str(mod_b_cls)],
+                    [],
+                    str(out_info),
+                    str(root),
+                    exclude_patterns=["**/CliSkippedA.class"],
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(
+                staged_sets,
+                [
+                    {"com/example/Keep.class", "com/example/CliSkippedB.class"},
+                    {
+                        "com/example/Keep.class",
+                        "com/example/ClusterReadMapping.class",
+                        "com/example/Helper$Companion.class",
+                        "com/example/gen/sub/Generated.class",
+                        "com/example/CliSkippedB.class",
+                    },
+                ],
+            )
+
+            staged_sets.clear()
+            cli_out = root / "cli.info"
+            argv = [
+                "jacoco_to_lcov.py",
+                "--ec-dir",
+                str(ec_dir),
+                "--class-dirs",
+                f"{mod_a_cls},{mod_b_cls}",
+                "--jacoco-cli",
+                str(cli_jar),
+                "--output",
+                str(cli_out),
+                "--chip-root",
+                str(root),
+                "--exclude-pattern",
+                "**/CliSkippedA.class",
+                "--exclude-pattern",
+                "**/CliSkippedB.class",
+            ]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch("helper.jacoco_to_lcov.find_java_binary", return_value="/jdk/bin/java"),
+                mock.patch("helper.jacoco_to_lcov.subprocess.run", side_effect=_fake_run),
+            ):
+                jacoco_to_lcov.main()
+
+            self.assertEqual(
+                staged_sets,
+                [
+                    {"com/example/Keep.class"},
+                    {
+                        "com/example/Keep.class",
+                        "com/example/ClusterReadMapping.class",
+                        "com/example/Helper$Companion.class",
+                        "com/example/gen/sub/Generated.class",
+                    },
+                ],
+            )
+
+    def test_append_jacoco_ec_coverage_selects_single_chiptool_gms_flavor(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            out_dir = root / "run_out"
+            output_dir = root / "report_out"
+            raw_info = output_dir / "lcov_raw.info"
+            profraw_dir = out_dir / "profraw"
+            main_src = root / "examples/android/CHIPTool/app/src/main/java"
+            gms_src = root / "examples/android/CHIPTool/app/src/gms/java"
+            nogms_src = root / "examples/android/CHIPTool/app/src/nogms/java"
+            for d in (profraw_dir, output_dir, main_src, gms_src, nogms_src):
+                d.mkdir(parents=True)
+            (profraw_dir / "run.ec").write_bytes(b"\x01\xc0\xc0\x10\x07")
+            (out_dir / "jacococli.jar").write_bytes(b"PK\x03\x04")
+
+            def _capture_source_dirs(env_val, arg_val):
+                recorded: list[list[str]] = []
+
+                def _fake_run(cmd, **kwargs):
+                    recorded.append(cmd)
+                    Path(cmd[cmd.index("--output") + 1]).write_text("TN:\nend_of_record\n")
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                env_patch = {} if env_val is None else {"MATTER_ENABLE_GMS": env_val}
+                with (
+                    mock.patch.dict(os.environ, env_patch, clear=True),
+                    mock.patch("helper.coverage_report.subprocess.run", side_effect=_fake_run),
+                ):
+                    ok = append_jacoco_ec_coverage(
+                        out_dir,
+                        output_dir,
+                        root,
+                        raw_info,
+                        timeout=60,
+                        matter_enable_gms=arg_val,
+                    )
+                self.assertTrue(ok)
+                src_arg = recorded[0][recorded[0].index("--source-dirs") + 1]
+                return set(src_arg.split(","))
+
+            cases = [
+                (None, None, True),
+                ("1", None, True),
+                ("true", None, True),
+                ("yes", None, True),
+                ("", None, False),
+                ("0", None, False),
+                ("false", None, False),
+                ("FALSE", None, False),
+                ("no", None, False),
+                ("No", None, False),
+                ("n", None, False),
+                ("off", None, False),
+                ("0", True, True),
+                ("1", False, False),
+            ]
+            for env_val, arg_val, expect_gms in cases:
+                with self.subTest(env=env_val, arg=arg_val):
+                    dirs = _capture_source_dirs(env_val, arg_val)
+                    self.assertIn(str(main_src), dirs)
+                    if expect_gms:
+                        self.assertIn(str(gms_src), dirs)
+                        self.assertNotIn(str(nogms_src), dirs)
+                    else:
+                        self.assertIn(str(nogms_src), dirs)
+                        self.assertNotIn(str(gms_src), dirs)
+
+    def test_append_jacoco_ec_coverage_filters_javac_variants(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            out_dir = root / "run_out"
+            output_dir = root / "report_out"
+            raw_info = output_dir / "lcov_raw.info"
+            profraw_dir = out_dir / "profraw"
+            app_javac = root / "out" / "android-x64-chip-tool" / "app" / "intermediates" / "javac"
+            debug_dir = app_javac / "debug" / "compileDebugJavaWithJavac" / "classes"
+            gms_debug_dir = app_javac / "gmsDebug" / "compileGmsDebugJavaWithJavac" / "classes"
+            release_dir = app_javac / "release" / "compileReleaseJavaWithJavac" / "classes"
+            unit_test_dir = app_javac / "debugUnitTest" / "compileDebugUnitTestJavaWithJavac" / "classes"
+            android_test_dir = (
+                app_javac / "debugAndroidTest" / "compileDebugAndroidTestJavaWithJavac" / "classes"
+            )
+            gn_classes_dir = root / "out" / "android-x64-chip-tool" / "obj" / "src" / "controller" / "classes"
+            for d in (
+                profraw_dir,
+                output_dir,
+                debug_dir,
+                gms_debug_dir,
+                release_dir,
+                unit_test_dir,
+                android_test_dir,
+                gn_classes_dir,
+            ):
+                d.mkdir(parents=True)
+            (profraw_dir / "run.ec").write_bytes(b"\x01\xc0\xc0\x10\x07")
+            (out_dir / "jacococli.jar").write_bytes(b"PK\x03\x04")
+
+            recorded: list[list[str]] = []
+
+            def _fake_run(cmd, **kwargs):
+                recorded.append(cmd)
+                Path(cmd[cmd.index("--output") + 1]).write_text("TN:\nend_of_record\n")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch("helper.coverage_report.subprocess.run", side_effect=_fake_run):
+                ok = append_jacoco_ec_coverage(out_dir, output_dir, root, raw_info, timeout=60)
+
+            self.assertTrue(ok)
+            passed_dirs = set(recorded[0][recorded[0].index("--class-dirs") + 1].split(","))
+            self.assertIn(str(debug_dir), passed_dirs)
+            self.assertIn(str(gms_debug_dir), passed_dirs)
+            self.assertIn(str(gn_classes_dir), passed_dirs)
+            self.assertNotIn(str(release_dir), passed_dirs)
+            self.assertNotIn(str(unit_test_dir), passed_dirs)
+            self.assertNotIn(str(android_test_dir), passed_dirs)
+
 
 if __name__ == "__main__":
     unittest.main()

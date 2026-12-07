@@ -990,14 +990,36 @@ def _is_uninstrumented_class_dir(path: Path) -> bool:
         for part in parts
     ):
         return False
-    return not any(
+    if any(
         prev == "intermediates" and curr == "classes"
         for prev, curr in zip(parts, parts[1:])
-    )
+    ):
+        return False
+    for idx, part in enumerate(parts):
+        if part == "javac" and idx + 1 < len(parts):
+            variant = parts[idx + 1].lower()
+            if "debug" not in variant or "test" in variant:
+                return False
+    return True
+
+
+def _matter_gms_enabled(matter_enable_gms: bool | None = None) -> bool:
+    """Returns whether CHIPTool's GMS flavor source dir is active (default True)."""
+    if matter_enable_gms is not None:
+        return bool(matter_enable_gms)
+    raw = os.environ.get("MATTER_ENABLE_GMS")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in {"", "0", "false", "no", "n", "off"}
 
 
 def append_jacoco_ec_coverage(
-    out_dir, output_dir, chip_root, raw_info, timeout: int | None = None
+    out_dir,
+    output_dir,
+    chip_root,
+    raw_info,
+    timeout: int | None = None,
+    matter_enable_gms: bool | None = None,
 ):
     ec_files = list((out_dir / "profraw").rglob("*.ec"))
     if not ec_files:
@@ -1021,11 +1043,15 @@ def append_jacoco_ec_coverage(
         if _is_uninstrumented_class_dir(d):
             class_dirs.append(str(d))
 
+    chiptool_flavor_src = (
+        "examples/android/CHIPTool/app/src/gms/java"
+        if _matter_gms_enabled(matter_enable_gms)
+        else "examples/android/CHIPTool/app/src/nogms/java"
+    )
     source_dirs = []
     for p in [
         "examples/android/CHIPTool/app/src/main/java",
-        "examples/android/CHIPTool/app/src/gms/java",
-        "examples/android/CHIPTool/app/src/nogms/java",
+        chiptool_flavor_src,
         "examples/tv-casting-app/android/App/app/src/main/java",
         "examples/tv-casting-app/android/App/app/src/compat/java",
         "examples/tv-app/android/App/common-api/src/main/java",

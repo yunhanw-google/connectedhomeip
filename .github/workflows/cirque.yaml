@@ -498,9 +498,13 @@ jobs:
                   fi
                   cov_list="$(mktemp)"
                   trap 'rm -f "$cov_list"' EXIT
-                  find "out/$ANDROID_TARGET" \( -path '*/lib/jni/*/*.so' -o -path '*/classes/*' -o -path '*/kotlin-classes/*' -o -name 'jacococli.jar' \) ! -path '*/instrumented/*' ! -path '*/intermediates/classes/*' ! -path '*/instrument*CirqueCoverageClasses/*' -type f -print0 2>/dev/null > "$cov_list" || true
+                  find "out/$ANDROID_TARGET" \( -path '*/lib/jni/*/*.so' -o -path '*/classes/*' -o -path '*/kotlin-classes/*' -o -name 'jacococli.jar' -o -name 'cirque-coverage-excludes.txt' \) ! -path '*/instrumented/*' ! -path '*/intermediates/classes/*' ! -path '*/instrument*CirqueCoverageClasses/*' -type f -print0 2>/dev/null > "$cov_list" || true
                   if [ "${CIRQUE_COVERAGE:-0}" = "1" ] && ! grep -zqE '(^|/)jacococli\.jar$' "$cov_list"; then
                     echo "::error::Required JaCoCo CLI jar (jacococli.jar) not found under out/$ANDROID_TARGET" >&2
+                    exit 1
+                  fi
+                  if [ "${CIRQUE_COVERAGE:-0}" = "1" ] && ! grep -zqE '(^|/)cirque-coverage-excludes\.txt$' "$cov_list"; then
+                    echo "::error::Required JaCoCo excludes manifest (cirque-coverage-excludes.txt) not found under out/$ANDROID_TARGET" >&2
                     exit 1
                   fi
                   ndk_llvm_files=()
@@ -774,9 +778,11 @@ jobs:
               # sibling Cirque containers, plus KVM (udev rule above) for the emulators.
               run: |
                   ndk_docker_args=()
+                  ndk_mount_dest=""
                   if [ -x "$PWD/out/android-ndk-llvm/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-profdata" ]; then
                     ndk_docker_args+=(--env "ANDROID_NDK_ROOT=$PWD/out/android-ndk-llvm")
                   elif [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+                    ndk_mount_dest="$ANDROID_NDK_LATEST_HOME"
                     ndk_docker_args+=(--env "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" --volume "$ANDROID_NDK_LATEST_HOME:$ANDROID_NDK_LATEST_HOME:ro")
                   fi
                   java_docker_args=()
@@ -789,13 +795,30 @@ jobs:
                     java_home_real="$(realpath "$java_home_dir")"
                     java_docker_args+=(--env "JAVA_HOME=$java_home_real")
                     case "$java_home_real" in
-                      /usr/lib/jvm/*)
+                      /usr/lib/jvm | /usr/lib/jvm/*)
                         java_docker_args+=(--volume /usr/lib/jvm:/usr/lib/jvm:ro)
                         ;;
                       *)
-                        java_docker_args+=(--volume "$java_home_real:$java_home_real:ro")
+                        java_mount_needed=1
+                        for mount_candidate in "$PWD" /tmp "${ANDROID_HOME:-}" "$ndk_mount_dest"; do
+                          [ -n "$mount_candidate" ] || continue
+                          mount_dest="$(realpath -s -m -- "$mount_candidate")"
+                          if [ -z "$mount_dest" ] || [ "$mount_dest" = "/" ]; then
+                            continue
+                          fi
+                          if [ "$java_home_real" = "$mount_dest" ] || [[ "$java_home_real" == "$mount_dest"/* ]]; then
+                            java_mount_needed=0
+                            break
+                          fi
+                        done
+                        if [ "$java_mount_needed" -eq 1 ]; then
+                          java_docker_args+=(--volume "$java_home_real:$java_home_real:ro")
+                        fi
                         ;;
                     esac
+                  else
+                    echo "::error::No executable host JDK found for Android JaCoCo coverage reporting" >&2
+                    exit 1
                   fi
                   integrations/docker/images/stage-2/chip-build-cirque/run.sh \
                      --env LOG_DIR=/tmp/cirque_test_output \

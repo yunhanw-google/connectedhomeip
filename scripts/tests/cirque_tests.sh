@@ -341,6 +341,9 @@ function __cirquetest_generate_coverage_report() {
         if [[ -n "${CIRQUE_GCOV_TOOL:-}" ]]; then
             docker_extra+=(--env "CIRQUE_GCOV_TOOL=$CIRQUE_GCOV_TOOL")
         fi
+        if [[ -n "${MATTER_ENABLE_GMS+x}" ]]; then
+            docker_extra+=(--env "MATTER_ENABLE_GMS=$MATTER_ENABLE_GMS")
+        fi
         if [[ -d /opt/android ]]; then
             docker_extra+=(--volume /opt/android:/opt/android:ro)
         fi
@@ -445,7 +448,7 @@ function __cirquetest_collect_profile_files() {
         return 0
     fi
     local staging_dir
-    staging_dir="$(mktemp -d "$dest_parent/.profraw_staging.XXXXXX")" || return 1
+    staging_dir="$(mktemp -d "${dest_parent%/}/.profraw_staging.XXXXXX")" || return 1
     local src rel dest_dir
     local copy_failed=0
     while IFS= read -r -d '' src; do
@@ -455,14 +458,45 @@ function __cirquetest_collect_profile_files() {
             copy_failed=1
             break
         fi
-    done < <(find "$search_root" \( -path "$dest_root" -o -path "$staging_dir" \) -prune -o -type f \( -name "*.profraw" -o -name "*.ec" \) -print0 2>/dev/null)
+    done < <(find "$search_root" \( -path "$dest_root" -o -path "$staging_dir" -o -path "${dest_parent%/}/.profraw_staging.*" -o -path "${dest_parent%/}/.profraw_backup.*" \) -prune -o -type f \( -name "*.profraw" -o -name "*.ec" \) -print0 2>/dev/null)
     if ((copy_failed)); then
         rm -rf "$staging_dir"
         echo "Warning: Failed to stage profile files from $search_root; keeping existing $dest_root" >&2
         return 1
     fi
-    rm -rf "$dest_root"
-    mv "$staging_dir" "$dest_root"
+    if [[ -e "$dest_root" || -L "$dest_root" ]]; then
+        local backup_parent backup_path
+        if ! backup_parent="$(mktemp -d "${dest_parent%/}/.profraw_backup.XXXXXX")"; then
+            rm -rf "$staging_dir"
+            echo "Warning: Failed to replace $dest_root with staged profile files" >&2
+            return 1
+        fi
+        backup_path="$backup_parent/prev"
+        if ! mv "$dest_root" "$backup_path"; then
+            rm -rf "$staging_dir" "$backup_parent"
+            echo "Warning: Failed to replace $dest_root with staged profile files" >&2
+            return 1
+        fi
+        if ! mv "$staging_dir" "$dest_root"; then
+            rm -rf "$staging_dir"
+            if mv "$backup_path" "$dest_root" 2>/dev/null; then
+                rm -rf "$backup_parent"
+            else
+                echo "Warning: Previous profile files remain at $backup_path" >&2
+            fi
+            echo "Warning: Failed to replace $dest_root with staged profile files" >&2
+            return 1
+        fi
+        if ! rm -rf "$backup_parent"; then
+            echo "Warning: Failed to clean up previous profile backup $backup_parent" >&2
+        fi
+    else
+        if ! mv "$staging_dir" "$dest_root"; then
+            rm -rf "$staging_dir"
+            echo "Warning: Failed to replace $dest_root with staged profile files" >&2
+            return 1
+        fi
+    fi
 }
 
 function __cirquetest_run_coverage_report() {
