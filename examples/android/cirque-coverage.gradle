@@ -15,8 +15,6 @@
  *   limitations under the License.
  */
 
-import com.android.build.api.artifact.ScopedArtifact
-import com.android.build.api.variant.ScopedArtifacts
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -310,10 +308,14 @@ if (enableCirqueCoverage) {
             dependsOn(stageJacocoCliTask, writeExcludesTask)
         }
 
-        variant.artifacts.forScope(ScopedArtifacts.Scope.PROJECT)
+        def agpClassLoader = androidComponents.getClass().classLoader
+        def scopedArtifactsScope = agpClassLoader.loadClass('com.android.build.api.variant.ScopedArtifacts$Scope')
+        def scopedArtifactClasses = agpClassLoader.loadClass('com.android.build.api.artifact.ScopedArtifact$CLASSES')
+
+        variant.artifacts.forScope(scopedArtifactsScope.PROJECT)
             .use(instrumentTask)
             .toTransform(
-                ScopedArtifact.CLASSES.INSTANCE,
+                scopedArtifactClasses.INSTANCE,
                 { it.inputJars },
                 { it.inputDirectories },
                 { it.outputJar }
