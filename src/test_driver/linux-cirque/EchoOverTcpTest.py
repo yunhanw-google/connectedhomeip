@@ -79,9 +79,9 @@ class TestEchoOverTCP(CHIPVirtualHome):
         req_device_id = req_ids[0]
 
         for _id in resp_ids:
+            prefix = gdb_prefix('gdb -batch -return-child-result -q -ex run -ex bt --args')
             self.execute_device_cmd(
-                _id,
-                f"CHIPCirqueDaemon.py -- run {gdb_prefix('gdb -batch -return-child-result -q -ex run -ex bt --args')}{CHIP_ECHO_RESPONDER_ESC} --tcp")
+                _id, f"CHIPCirqueDaemon.py -- run {prefix}{CHIP_ECHO_RESPONDER_ESC} --tcp")
 
         command = f"gdb -return-child-result -q -ex run -ex bt --args {CHIP_ECHO_REQUESTER_ESC} {{}} --tcp"
 

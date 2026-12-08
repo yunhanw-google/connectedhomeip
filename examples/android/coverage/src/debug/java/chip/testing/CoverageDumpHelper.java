@@ -17,6 +17,7 @@
 
 package chip.testing;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.util.Log;
@@ -24,6 +25,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.lang.reflect.Method;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 
 /**
@@ -35,8 +38,49 @@ public final class CoverageDumpHelper {
   public static final String EXTRA_COVERAGE_TOKEN = "coverage_token";
   private static final Pattern COVERAGE_TOKEN_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
   private static final Object JACOCO_DUMP_LOCK = new Object();
+  private static final ExecutorService DUMP_EXECUTOR =
+      Executors.newSingleThreadExecutor(
+          runnable -> {
+            Thread thread = new Thread(runnable, "cirque-coverage-dump");
+            thread.setDaemon(true);
+            return thread;
+          });
 
   private CoverageDumpHelper() {}
+
+  public static void handleDumpBroadcastAsync(
+      BroadcastReceiver receiver,
+      Context context,
+      Intent intent,
+      Set<String> allowedActions,
+      boolean flushNative) {
+    if (receiver == null) {
+      handleDumpBroadcast(context, intent, allowedActions, flushNative);
+      return;
+    }
+    final BroadcastReceiver.PendingResult pendingResult = receiver.goAsync();
+    if (pendingResult == null) {
+      handleDumpBroadcast(context, intent, allowedActions, flushNative);
+      return;
+    }
+    final Context appContext =
+        (context != null && context.getApplicationContext() != null)
+            ? context.getApplicationContext()
+            : context;
+    try {
+      DUMP_EXECUTOR.execute(
+          () -> {
+            try {
+              handleDumpBroadcast(appContext, intent, allowedActions, flushNative);
+            } finally {
+              pendingResult.finish();
+            }
+          });
+    } catch (RuntimeException e) {
+      Log.e(TAG, "Failed to schedule async coverage dump", e);
+      pendingResult.finish();
+    }
+  }
 
   public static void handleDumpBroadcast(
       Context context, Intent intent, Set<String> allowedActions, boolean flushNative) {

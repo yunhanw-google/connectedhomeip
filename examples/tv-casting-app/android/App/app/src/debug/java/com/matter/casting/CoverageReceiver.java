@@ -34,7 +34,7 @@ public class CoverageReceiver extends BroadcastReceiver {
 
   @Override
   public void onReceive(Context context, Intent intent) {
-    CoverageDumpHelper.handleDumpBroadcast(
-        context, intent, ALLOWED_ACTIONS, /* flushNative= */ true);
+    CoverageDumpHelper.handleDumpBroadcastAsync(
+        this, context, intent, ALLOWED_ACTIONS, /* flushNative= */ true);
   }
 }

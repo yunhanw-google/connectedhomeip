@@ -24,7 +24,8 @@ import chip.testing.CoverageDumpHelper
 
 class CoverageReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
-    CoverageDumpHelper.handleDumpBroadcast(
+    CoverageDumpHelper.handleDumpBroadcastAsync(
+      this,
       context,
       intent,
       ALLOWED_ACTIONS,

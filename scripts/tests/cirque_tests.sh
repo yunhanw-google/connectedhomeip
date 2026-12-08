@@ -372,6 +372,15 @@ function __cirquetest_generate_coverage_report() {
             esac
             docker_extra+=(--env "JAVA_HOME=$java_home_real")
         fi
+        local cov_mount
+        for cov_mount in "$out_dir" "$cov_dir"; do
+            case "$cov_mount" in
+                "$REPO_DIR" | "$REPO_DIR"/* | /tmp | /tmp/*) ;;
+                *)
+                    docker_extra+=(--volume "$cov_mount:$cov_mount")
+                    ;;
+            esac
+        done
         local container_name="cirque-coverage-$$-${RANDOM}"
         local prev_int prev_term
         prev_int=$(trap -p INT)

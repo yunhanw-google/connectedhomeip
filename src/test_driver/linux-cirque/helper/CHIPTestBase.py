@@ -723,7 +723,7 @@ class CHIPVirtualHome:
                 pm_res = self.execute_device_cmd(
                     device_id, f"adb shell pm path {shlex.quote(pkg)}", timeout=cmd_timeout
                 )
-                if not (pm_res.get("output") or "").strip():
+                if str(pm_res.get("return_code", "1")) != "0" or not (pm_res.get("output") or "").strip():
                     continue
 
                 cmd_timeout = self._optional_cmd_timeout(deadline)

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import logging
 import os
@@ -159,18 +160,14 @@ def _group_module_class_dirs(
         start_idx = 1 if abs_path.is_absolute() else 0
         anchored_to_root = False
         if abs_root is not None:
-            try:
+            with contextlib.suppress(ValueError):
                 rel = abs_path.relative_to(abs_root)
                 start_idx = len(parts) - len(rel.parts)
                 anchored_to_root = True
-            except ValueError:
-                pass
         if not anchored_to_root:
-            try:
+            with contextlib.suppress(ValueError):
                 rel_tmp = abs_path.relative_to(temp_root)
                 start_idx = max(start_idx, len(parts) - len(rel_tmp.parts))
-            except ValueError:
-                pass
 
         module_root = abs_str
         for idx in range(start_idx, len(parts)):
@@ -421,10 +418,8 @@ def _write_lcov_atomic(
                 f.write("end_of_record\n")
         os.replace(tmp_path, output)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_path)
-        except OSError:
-            pass
         raise
 
 

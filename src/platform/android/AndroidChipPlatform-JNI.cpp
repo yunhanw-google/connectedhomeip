@@ -25,7 +25,6 @@
 #include <cstdio>
 #include <jni.h>
 #include <lib/core/CHIPError.h>
-#include <lib/support/Assertions.h>
 #include <lib/support/CHIPJNIError.h>
 #include <lib/support/CHIPMem.h>
 #include <lib/support/CodeUtils.h>
@@ -551,67 +550,57 @@ JNI_METHOD(jboolean, nativeFlushCoverageProfile)(JNIEnv * env, jclass /* clazz *
         return JNI_FALSE;
     }
 
-    const char * path = env->GetStringUTFChars(profilePath, nullptr);
+    chip::JniUtfString utfPath(env, profilePath);
+    const char * path = utfPath.c_str();
     if (path == nullptr)
     {
         ChipLogError(DeviceLayer, "nativeFlushCoverageProfile(): Failed to get UTF chars for profilePath");
         return JNI_FALSE;
     }
 
-    jboolean success = JNI_FALSE;
-    uint64_t size    = __llvm_profile_get_size_for_buffer();
+    uint64_t size = __llvm_profile_get_size_for_buffer();
     if (size == 0 || size > std::numeric_limits<size_t>::max())
     {
         ChipLogError(DeviceLayer, "nativeFlushCoverageProfile(): Invalid LLVM coverage buffer size: %llu",
                      static_cast<unsigned long long>(size));
-    }
-    else
-    {
-        const size_t bufferSize = static_cast<size_t>(size);
-        std::unique_ptr<char[]> buf(new (std::nothrow) char[bufferSize]);
-        if (buf == nullptr)
-        {
-            ChipLogError(DeviceLayer, "nativeFlushCoverageProfile(): Failed to allocate %zu bytes for LLVM coverage profile",
-                         bufferSize);
-        }
-        else
-        {
-            int rc = __llvm_profile_write_buffer(buf.get());
-            if (rc != 0)
-            {
-                ChipLogError(DeviceLayer, "nativeFlushCoverageProfile(): __llvm_profile_write_buffer failed with rc=%d", rc);
-            }
-            else
-            {
-                FILE * f = std::fopen(path, "wb");
-                if (f == nullptr)
-                {
-                    ChipLogError(DeviceLayer, "nativeFlushCoverageProfile(): Failed to open coverage profile %s", path);
-                }
-                else
-                {
-                    size_t written = std::fwrite(buf.get(), 1, bufferSize, f);
-                    int closeRc    = std::fclose(f);
-                    if (closeRc != 0 || written != bufferSize)
-                    {
-                        std::remove(path);
-                        ChipLogError(
-                            DeviceLayer,
-                            "nativeFlushCoverageProfile(): Failed to write coverage profile %s (written=%zu/%zu, closeRc=%d)", path,
-                            written, bufferSize, closeRc);
-                    }
-                    else
-                    {
-                        ChipLogProgress(DeviceLayer, "Flushed LLVM coverage profile to %s (%zu bytes)", path, written);
-                        success = JNI_TRUE;
-                    }
-                }
-            }
-        }
+        return JNI_FALSE;
     }
 
-    env->ReleaseStringUTFChars(profilePath, path);
-    return success;
+    const size_t bufferSize = static_cast<size_t>(size);
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[bufferSize]);
+    if (buf == nullptr)
+    {
+        ChipLogError(DeviceLayer, "nativeFlushCoverageProfile(): Failed to allocate %zu bytes for LLVM coverage profile",
+                     bufferSize);
+        return JNI_FALSE;
+    }
+
+    int rc = __llvm_profile_write_buffer(buf.get());
+    if (rc != 0)
+    {
+        ChipLogError(DeviceLayer, "nativeFlushCoverageProfile(): __llvm_profile_write_buffer failed with rc=%d", rc);
+        return JNI_FALSE;
+    }
+
+    FILE * f = std::fopen(path, "wb");
+    if (f == nullptr)
+    {
+        ChipLogError(DeviceLayer, "nativeFlushCoverageProfile(): Failed to open coverage profile %s", path);
+        return JNI_FALSE;
+    }
+
+    size_t written = std::fwrite(buf.get(), 1, bufferSize, f);
+    int closeRc    = std::fclose(f);
+    if (closeRc != 0 || written != bufferSize)
+    {
+        std::remove(path);
+        ChipLogError(DeviceLayer, "nativeFlushCoverageProfile(): Failed to write coverage profile %s (written=%zu/%zu, closeRc=%d)",
+                     path, written, bufferSize, closeRc);
+        return JNI_FALSE;
+    }
+
+    ChipLogProgress(DeviceLayer, "Flushed LLVM coverage profile to %s (%zu bytes)", path, written);
+    return JNI_TRUE;
 #else
     IgnoreUnusedVariable(env);
     IgnoreUnusedVariable(profilePath);

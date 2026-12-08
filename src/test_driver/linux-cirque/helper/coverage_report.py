@@ -116,12 +116,10 @@ def parse_lcov_info(info_content: str) -> dict[str, dict[str, int]]:
             # Format: DA:<line_number>,<execution_count>[,<checksum>]
             parts = line[3:].split(",")
             if len(parts) >= 2:
-                try:
+                with contextlib.suppress(ValueError):
                     lineno = int(parts[0])
                     hits = int(parts[1])
                     rec_lines[lineno] = rec_lines.get(lineno, 0) + hits
-                except ValueError:
-                    pass
         elif line.startswith("FN:"):
             parsed = _parse_fn_record(line[3:])
             if parsed is not None:
@@ -129,11 +127,9 @@ def parse_lcov_info(info_content: str) -> dict[str, dict[str, int]]:
         elif line.startswith("FNDA:"):
             parts = line[5:].split(",", 1)
             if len(parts) == 2:
-                try:
+                with contextlib.suppress(ValueError):
                     hits = int(parts[0])
                     rec_funcs[parts[1]] = rec_funcs.get(parts[1], 0) + hits
-                except ValueError:
-                    pass
         elif line.startswith("LF:"):
             with contextlib.suppress(ValueError):
                 rec_lf = int(line[3:])
@@ -301,7 +297,10 @@ def generate_markdown_summary(summary_data: dict, title: str = "Matter Virtual-H
         "| Metric | Total | Covered | Coverage % |",
         "| :--- | :--- | :--- | :--- |",
         f"| **Lines** | {overall['lines_found']:,} | {overall['lines_hit']:,} | **{overall['line_coverage_pct']:.2f}%** |",
-        f"| **Functions** | {overall['functions_found']:,} | {overall['functions_hit']:,} | **{overall['function_coverage_pct']:.2f}%** |",
+        (
+            f"| **Functions** | {overall['functions_found']:,} | {overall['functions_hit']:,} "
+            f"| **{overall['function_coverage_pct']:.2f}%** |"
+        ),
         f"| **Instrumented Files** | {overall['total_files']:,} | - | - |",
         "",
         "## Subsystem Breakdown",
@@ -591,11 +590,9 @@ def sanitize_lcov_out_of_range_lines(info_path: Path) -> int:
                 removed += 1
                 block_fn_removed += 1
                 continue
-            try:
+            with contextlib.suppress(ValueError):
                 if int(parts[0]) > 0:
                     block_fn_hit += 1
-            except ValueError:
-                pass
             out_lines.append(line)
         elif current_max_line is not None and stripped.startswith("BRDA:"):
             parts = stripped[5:].split(",")

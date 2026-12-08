@@ -38,9 +38,9 @@ for path in (SCRIPT_DIR, CIRQUE_ROOT):
     if path not in sys.path:
         sys.path.insert(0, path)
 
-from cirque.capabilities.pcapcapability import DLT_EN10MB, PcapWriter  # noqa: E402  # noqa: E402 isort:skip
-from cirque.pcap import flow_visualizer as fv  # noqa: E402  # noqa: E402 isort:skip
-import matter_flow_plugin  # noqa: E402  # noqa: E402 isort:skip
+from cirque.capabilities.pcapcapability import DLT_EN10MB, PcapWriter  # noqa: E402 isort:skip
+from cirque.pcap import flow_visualizer as fv  # noqa: E402 isort:skip
+import matter_flow_plugin  # noqa: E402 isort:skip
 
 SIGMA1 = bytes.fromhex('040000000662620e6f2c963497cf112205304015')
 SIGMA2 = bytes.fromhex('01000000772ebd0a6f2c963497cf112206314015')
@@ -763,6 +763,30 @@ class CommissioningFlowEndToEndTest(unittest.TestCase):
         self.assertTrue(any('Sigma1' in ev['title'] for ev in window))
         self.assertIn('"10.0.1.20": 2', page)
         self.assertIn('"10.0.1.21": 0', page)
+
+    def test_parse_log_directory_preserves_distinct_containers_of_same_type(self):
+        line = (
+            '[1791928996.123456] [164:164] [DMG] Received command for Endpoint=0 '
+            'Cluster=0x0000_0031 Command=0x0000_0002\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in (
+                'CHIPEndDevice-1791928996-aaaaaaaa.log',
+                'CHIPEndDevice-1791928996-bbbbbbbb.log',
+                'CHIPEndDevice-1791928996-aaaaaaaa-thread-diag.log',
+            ):
+                with open(os.path.join(tmp, name), 'w', encoding='utf-8') as f:
+                    f.write(line)
+            events = matter_flow_plugin.parse_log_directory(tmp)
+        # Distinct sibling containers keep both events; thread-diag duplicate of aaaaaaaa is dropped.
+        self.assertEqual(len(events), 2)
+        self.assertEqual(
+            {ev.details['log_file'] for ev in events},
+            {
+                'CHIPEndDevice-1791928996-aaaaaaaa.log',
+                'CHIPEndDevice-1791928996-bbbbbbbb.log',
+            },
+        )
 
 
 if __name__ == '__main__':

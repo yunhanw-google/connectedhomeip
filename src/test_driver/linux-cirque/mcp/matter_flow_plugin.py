@@ -659,14 +659,20 @@ def parse_log_directory(log_dir: str) -> list[FlowEvent]:
     paths = sorted(
         list_log_files(log_dir), key=lambda p: p.endswith('-thread-diag.log')
     )
-    seen: dict[Any, str] = {}
+    seen: set[tuple[str, float, str]] = set()
     for log_path in paths:
+        basename = os.path.basename(log_path)
+        is_thread_diag = basename.endswith('-thread-diag.log')
+        stem = (
+            basename[:-len('-thread-diag.log')]
+            if is_thread_diag
+            else re.sub(r'\.log$', '', basename)
+        )
         for ev in parse_log_file(log_path):
-            node = re.sub(r' \(thread-diag\)$', '', str(ev.details.get('node', '')))
-            key = (node, ev.timestamp, ev.title)
-            if node and seen.get(key, log_path) != log_path:
+            key = (stem, ev.timestamp, ev.title)
+            if is_thread_diag and key in seen:
                 continue
-            seen[key] = log_path
+            seen.add(key)
             events.append(ev)
     return events
 
