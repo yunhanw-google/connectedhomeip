@@ -40,6 +40,7 @@ CHIP_TV_APP_ESC = shlex.quote(str(CHIP_REPO_PATH / "out/debug/tv-app/chip-tv-app
 CHIP_TV_CASTING_APP_ESC = shlex.quote(str(CHIP_REPO_PATH / "out/debug/tv-casting-app/chip-tv-casting-app"))
 LIT_ICD_APP_ESC = shlex.quote(str(CHIP_REPO_PATH / "out/debug/lit_icd/lit-icd-app"))
 
+
 def android_out_dir(target: str) -> Path:
     """Resolves the Android build output directory, preferring -coverage when active."""
     cov_dir = CHIP_REPO_PATH / "out" / f"{target}-coverage"
