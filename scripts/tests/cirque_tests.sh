@@ -365,7 +365,7 @@ function __cirquetest_generate_coverage_report() {
                     ;;
                 /opt/android | /opt/android/* | "$REPO_DIR" | "$REPO_DIR"/* | /tmp | /tmp/*) ;;
                 *)
-                    if [[ -z "$ndk_root" || ( "$java_home_real" != "$ndk_root" && "$java_home_real" != "$ndk_root"/* ) ]]; then
+                    if [[ -z "$ndk_root" || ("$java_home_real" != "$ndk_root" && "$java_home_real" != "$ndk_root"/*) ]]; then
                         docker_extra+=(--volume "$java_home_real:$java_home_real:ro")
                     fi
                     ;;

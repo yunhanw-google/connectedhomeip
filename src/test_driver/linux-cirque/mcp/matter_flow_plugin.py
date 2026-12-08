@@ -103,7 +103,7 @@ def _infer_node_name(filename: str) -> str:
     m = _FILENAME_EPOCH_RE.search(base)
     if m:
         prefix = base[: m.start()]
-        suffix = base[m.end() :]
+        suffix = base[m.end():]
         if '-' in suffix:
             extra = suffix.split('-', 1)[1]
             return f'{prefix} ({extra})'

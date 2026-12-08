@@ -1899,7 +1899,6 @@ class TestJacocoToLcov(unittest.TestCase):
 
     def test_jacoco_module_scoped_excludes_file_and_cli_exclude_pattern(self):
         from helper import jacoco_to_lcov  # noqa: E402 isort:skip
-
         # Ant-style glob rules mirror cirque-coverage.gradle.
         cluster_re = jacoco_to_lcov._glob_to_regex("**/Cluster*Mapping*.class")
         self.assertIsNotNone(cluster_re.match("ClusterReadMapping.class"))
