@@ -783,8 +783,11 @@ def append_llvm_profraw_coverage(
 
     ignore_regex = "|".join([
         f"^{re.escape(str(chip_root.resolve()))}/third_party/.*",
+        f"^{re.escape(str(chip_root.resolve()))}/\\.environment/.*",
         r".*/third_party/connectedhomeip/third_party/.*",
         r".*/zzz_generated/.*",
+        r"^/opt/android/.*",
+        r".*/sysroot/usr/include/.*",
         r"^/usr/include/.*",
         r"^/usr/lib/.*",
         r".*/src/app/util/mock/.*",
@@ -978,9 +981,9 @@ def append_llvm_profraw_coverage(
 
 
 def _is_uninstrumented_class_dir(path: Path) -> bool:
-    """Returns True when path is an uninstrumented compiled classes dir."""
+    """Returns True when path is an uninstrumented app-project classes dir."""
     parts = path.parts
-    if "instrumented" in parts:
+    if "instrumented" in parts or "obj" in parts:
         return False
     if any(
         fnmatch.fnmatchcase(part, "instrument*CirqueCoverageClasses")
@@ -1238,8 +1241,11 @@ def generate_coverage_report(out_dir: Path, output_dir: Path, chip_root: Path,
     exclude_patterns = [
         "*/zzz_generated/*",
         f"{chip_root}/third_party/*",
+        f"{chip_root}/.environment/*",
         f"{chip_root}/out/*",
         f"{out_dir}/*",
+        "/opt/android/*",
+        "*/sysroot/usr/include/*",
         "/usr/include/*",
         "/usr/lib/*",
         f"{chip_root}/src/app/util/mock/*",

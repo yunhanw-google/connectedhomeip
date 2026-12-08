@@ -2150,10 +2150,69 @@ class TestJacocoToLcov(unittest.TestCase):
             passed_dirs = set(recorded[0][recorded[0].index("--class-dirs") + 1].split(","))
             self.assertIn(str(debug_dir), passed_dirs)
             self.assertIn(str(gms_debug_dir), passed_dirs)
-            self.assertIn(str(gn_classes_dir), passed_dirs)
+            self.assertNotIn(str(gn_classes_dir), passed_dirs)
             self.assertNotIn(str(release_dir), passed_dirs)
             self.assertNotIn(str(unit_test_dir), passed_dirs)
             self.assertNotIn(str(android_test_dir), passed_dirs)
+
+    def test_llvm_ignore_regex_excludes_ndk_sysroot_and_environment(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            out_dir = root / "out" / "debug"
+            output_dir = root / "report_out"
+            raw_info = output_dir / "lcov_raw.info"
+            profraw_dir = out_dir / "profraw"
+            profraw_dir.mkdir(parents=True)
+            output_dir.mkdir(parents=True)
+            (profraw_dir / "run.profraw").write_bytes(b"profraw")
+
+            fake_bin = (
+                root
+                / "out"
+                / "android-x64-chip-tool-coverage"
+                / "lib"
+                / "jni"
+                / "x86_64"
+                / "libCHIPController.so"
+            )
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_bytes(b"\x7fELF")
+
+            fake_profdata = root / "llvm-profdata"
+            fake_cov = root / "llvm-cov"
+            fake_profdata.write_text("#!/bin/sh\n")
+            fake_cov.write_text("#!/bin/sh\n")
+
+            recorded_export_cmds: list[list[str]] = []
+
+            def _fake_run(cmd, **kwargs):
+                if str(cmd[0]).endswith("llvm-cov") and "export" in cmd:
+                    recorded_export_cmds.append(cmd)
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="SF:/app/foo.cpp\nDA:1,1\nend_of_record\n", stderr=""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch("helper.coverage_report.has_llvm_coverage_mapping", side_effect=lambda p: p == fake_bin),
+                mock.patch(
+                    "helper.coverage_report._find_llvm_tool",
+                    side_effect=lambda name, *a, **kw: fake_profdata if name == "llvm-profdata" else fake_cov,
+                ),
+                mock.patch("helper.coverage_report.subprocess.run", side_effect=_fake_run),
+            ):
+                ok = append_llvm_profraw_coverage(out_dir, output_dir, root, raw_info, timeout=60)
+
+            self.assertTrue(ok)
+            self.assertEqual(len(recorded_export_cmds), 1)
+            cmd = recorded_export_cmds[0]
+            pattern = cmd[cmd.index("-ignore-filename-regex") + 1]
+            self.assertRegex(
+                "/opt/android/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/c++/v1/vector",
+                pattern,
+            )
+            self.assertRegex("/custom/ndk/sysroot/usr/include/stdlib.h", pattern)
+            self.assertRegex(f"{root.resolve()}/.environment/cipd/packages/pigweed/include/foo.h", pattern)
 
 
 if __name__ == "__main__":

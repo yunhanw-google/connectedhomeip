@@ -805,6 +805,8 @@ class AndroidCirqueTestBase(CHIPVirtualHome):
     def _find_chiptool_apk(self, req_device_id: str) -> str | None:
         apk_candidates = (
             str(CHIP_TOOL_APK_PATH),
+            f'{CHIP_REPO_STR}/out/android-x64-chip-tool-coverage/outputs/apk/debug/app-debug.apk',
+            '/connectedhomeip/out/android-x64-chip-tool-coverage/outputs/apk/debug/app-debug.apk',
             f'{CHIP_REPO_STR}/out/android-x64-chip-tool/outputs/apk/debug/app-debug.apk',
             '/connectedhomeip/out/android-x64-chip-tool/outputs/apk/debug/app-debug.apk',
             '/tmp/CHIPTool.apk',

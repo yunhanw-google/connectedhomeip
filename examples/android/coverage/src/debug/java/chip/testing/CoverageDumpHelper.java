@@ -38,13 +38,19 @@ public final class CoverageDumpHelper {
   public static final String EXTRA_COVERAGE_TOKEN = "coverage_token";
   private static final Pattern COVERAGE_TOKEN_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
   private static final Object JACOCO_DUMP_LOCK = new Object();
+  private static final Object NATIVE_FLUSH_LOCK = new Object();
+
+  @FunctionalInterface
+  private interface CoverageWriter {
+    boolean writeTo(File tmpFile) throws Throwable;
+  }
+
   private static final ExecutorService DUMP_EXECUTOR =
-      Executors.newSingleThreadExecutor(
-          runnable -> {
-            Thread thread = new Thread(runnable, "cirque-coverage-dump");
-            thread.setDaemon(true);
-            return thread;
-          });
+      Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "cirque-coverage-dump");
+        thread.setDaemon(true);
+        return thread;
+      });
 
   private CoverageDumpHelper() {}
 
@@ -68,14 +74,13 @@ public final class CoverageDumpHelper {
             ? context.getApplicationContext()
             : context;
     try {
-      DUMP_EXECUTOR.execute(
-          () -> {
-            try {
-              handleDumpBroadcast(appContext, intent, allowedActions, flushNative);
-            } finally {
-              pendingResult.finish();
-            }
-          });
+      DUMP_EXECUTOR.execute(() -> {
+        try {
+          handleDumpBroadcast(appContext, intent, allowedActions, flushNative);
+        } finally {
+          pendingResult.finish();
+        }
+      });
     } catch (RuntimeException e) {
       Log.e(TAG, "Failed to schedule async coverage dump", e);
       pendingResult.finish();
@@ -116,79 +121,99 @@ public final class CoverageDumpHelper {
     dumpJacocoCoverage(filesDir, token);
 
     if (flushNative) {
-      flushNativeCoverage(context, token);
+      flushNativeCoverage(filesDir, token);
     }
   }
 
-  private static boolean dumpJacocoCoverage(File filesDir, String token) {
-    String fileName = (token != null) ? ("coverage_" + token + ".ec") : "coverage.ec";
+  private static boolean writeCoverageAtomically(
+      File filesDir,
+      String extension,
+      String token,
+      Object lock,
+      String label,
+      CoverageWriter writer) {
+    String fileName =
+        (token != null) ? ("coverage_" + token + "." + extension) : ("coverage." + extension);
     File tmpFile = new File(filesDir, fileName + ".tmp");
     File outFile = new File(filesDir, fileName);
 
-    synchronized (JACOCO_DUMP_LOCK) {
+    synchronized (lock) {
       if (tmpFile.exists() && !tmpFile.delete()) {
-        Log.e(TAG, "Failed to remove stale temp JaCoCo file: " + tmpFile.getAbsolutePath());
+        Log.e(TAG, "Failed to remove stale temp " + label + " file: " + tmpFile.getAbsolutePath());
         return false;
       }
       if (outFile.exists() && !outFile.delete()) {
-        Log.e(TAG, "Failed to remove stale JaCoCo file: " + outFile.getAbsolutePath());
+        Log.e(TAG, "Failed to remove stale " + label + " file: " + outFile.getAbsolutePath());
         return false;
       }
 
       boolean renamed = false;
       try {
-        Class<?> rtClass = Class.forName("org.jacoco.agent.rt.RT");
-        Object agent = rtClass.getMethod("getAgent").invoke(null);
-        if (agent == null) {
-          Log.w(TAG, "JaCoCo RT.getAgent() returned null");
+        if (!writer.writeTo(tmpFile) || !tmpFile.exists() || tmpFile.length() == 0) {
+          Log.w(TAG, label + " dump did not produce data at " + tmpFile.getAbsolutePath());
           return false;
-        }
-        Class<?> agentInterface = Class.forName("org.jacoco.agent.rt.IAgent");
-        byte[] data =
-            (byte[])
-                agentInterface.getMethod("getExecutionData", boolean.class).invoke(agent, false);
-        if (data == null || data.length == 0) {
-          Log.w(TAG, "JaCoCo agent returned empty execution data");
-          return false;
-        }
-        try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
-          fos.write(data);
         }
         if (!tmpFile.renameTo(outFile)) {
-          Log.e(TAG, "Failed to rename JaCoCo coverage file to " + outFile.getAbsolutePath());
+          Log.e(TAG, "Failed to rename " + label + " file to " + outFile.getAbsolutePath());
           return false;
         }
         renamed = true;
-        Log.i(TAG, "JaCoCo coverage dumped to " + outFile.getAbsolutePath());
+        Log.i(TAG, label + " written to " + outFile.getAbsolutePath());
         return true;
       } catch (Throwable t) {
-        Log.e(TAG, "Failed to dump JaCoCo coverage", t);
+        Log.e(TAG, "Failed to write " + label, t);
         return false;
       } finally {
         if (!renamed && tmpFile.exists()) {
           if (!tmpFile.delete()) {
-            Log.w(TAG, "Failed to clean up temp JaCoCo file: " + tmpFile.getAbsolutePath());
+            Log.w(TAG, "Failed to clean up temp " + label + " file: " + tmpFile.getAbsolutePath());
           }
         }
       }
     }
   }
 
-  private static boolean flushNativeCoverage(Context context, String token) {
-    try {
-      Class<?> platformClass = Class.forName("chip.platform.AndroidChipPlatform");
-      Method flushMethod =
-          platformClass.getMethod("flushCoverageProfile", Context.class, String.class);
-      Object result = flushMethod.invoke(null, context, token);
-      if (Boolean.TRUE.equals(result)) {
-        Log.i(TAG, "Native coverage flushed.");
-        return true;
-      }
-      Log.w(TAG, "Native coverage flush skipped or returned false.");
-      return false;
-    } catch (Throwable t) {
-      Log.e(TAG, "Failed to flush native coverage", t);
-      return false;
-    }
+  private static boolean dumpJacocoCoverage(File filesDir, String token) {
+    return writeCoverageAtomically(
+        filesDir,
+        "ec",
+        token,
+        JACOCO_DUMP_LOCK,
+        "JaCoCo coverage",
+        tmpFile -> {
+          Class<?> rtClass = Class.forName("org.jacoco.agent.rt.RT");
+          Object agent = rtClass.getMethod("getAgent").invoke(null);
+          if (agent == null) {
+            Log.w(TAG, "JaCoCo RT.getAgent() returned null");
+            return false;
+          }
+          Class<?> agentInterface = Class.forName("org.jacoco.agent.rt.IAgent");
+          byte[] data =
+              (byte[])
+                  agentInterface.getMethod("getExecutionData", boolean.class).invoke(agent, false);
+          if (data == null || data.length == 0) {
+            Log.w(TAG, "JaCoCo agent returned empty execution data");
+            return false;
+          }
+          try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+            fos.write(data);
+          }
+          return true;
+        });
+  }
+
+  private static boolean flushNativeCoverage(File filesDir, String token) {
+    return writeCoverageAtomically(
+        filesDir,
+        "profraw",
+        token,
+        NATIVE_FLUSH_LOCK,
+        "Native coverage",
+        tmpFile -> {
+          Class<?> platformClass = Class.forName("chip.platform.AndroidChipPlatform");
+          Method flushMethod = platformClass.getMethod("flushCoverageProfile", String.class);
+          Object result = flushMethod.invoke(null, tmpFile.getAbsolutePath());
+          return Boolean.TRUE.equals(result);
+        });
   }
 }

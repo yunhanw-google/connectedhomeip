@@ -146,24 +146,27 @@ class TestAndroidBuilderCoverage(unittest.TestCase):
                 any("Failed to read" in msg and "permission denied" in msg for msg in cm.output)
             )
 
-    def test_coverage_enabled_warning_logged_once_per_instance(self):
+    def test_coverage_ignores_ambient_cirque_coverage_env(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            builder = self._make_builder(tmpdir, use_coverage=False)
+            with mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "1"}, clear=False):
+                self.assertFalse(builder._coverage_enabled())
+                self.assertEqual(builder._gradle_coverage_flags(), [])
+
+    def test_coverage_conflicts_with_size_optimized_or_release_fail_fast(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             builder = self._make_builder(
                 tmpdir, use_coverage=True, optimize_size=True
             )
-            with self.assertLogs("builders.android", level="WARNING") as cm:
-                self.assertFalse(builder._coverage_enabled())
-                self.assertFalse(builder._coverage_enabled())
-                self.assertFalse(builder._coverage_enabled())
-            self.assertEqual(len(cm.output), 1)
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                builder._coverage_enabled()
 
-            release_builder = self._make_builder(
-                tmpdir, use_coverage=True, build_profile=BuildProfile.RELEASE
-            )
-            with self.assertLogs("builders.android", level="WARNING") as cm2:
-                self.assertFalse(release_builder._coverage_enabled())
-                self.assertFalse(release_builder._coverage_enabled())
-            self.assertEqual(len(cm2.output), 1)
+            for profile in (BuildProfile.RELEASE, BuildProfile.RELEASE_SIZE):
+                release_builder = self._make_builder(
+                    tmpdir, use_coverage=True, build_profile=profile
+                )
+                with self.assertRaisesRegex(ValueError, "incompatible"):
+                    release_builder._coverage_enabled()
 
     def test_build_android_target_coverage_modifier(self):
         target = BuildAndroidTarget()
@@ -183,6 +186,24 @@ class TestAndroidBuilderCoverage(unittest.TestCase):
         self.assertIsNotNone(builder)
         self.assertIsInstance(builder, AndroidBuilder)
         self.assertTrue(builder.use_coverage)
+        self.assertEqual(builder._gradle_coverage_flags(), ["-PcirqueCoverage=true"])
+
+        for conflicting_name in (
+            "android-x64-chip-tool-size-optimized-coverage",
+            "android-x64-chip-tool-coverage-size-optimized",
+        ):
+            conflicting = target.Create(
+                conflicting_name,
+                runner=runner,
+                repository_path=root,
+                output_prefix="/OUTPUT/DIR",
+                verbose=False,
+                quiet=True,
+                ninja_jobs=None,
+                builder_options=BuilderOptions(),
+                output_dir_lock=OutDirLock(),
+            )
+            self.assertIsNone(conflicting)
 
 
 if __name__ == "__main__":

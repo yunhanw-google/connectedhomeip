@@ -134,7 +134,6 @@ class AndroidBuilder(Builder):
         self.app = app
         self.optimize_size = optimize_size
         self.use_coverage = use_coverage
-        self._coverage_skip_warned = False
 
     @staticmethod
     def _parse_args_gn_use_coverage(args_content: str) -> bool:
@@ -147,27 +146,20 @@ class AndroidBuilder(Builder):
         return has_coverage
 
     def _coverage_enabled(self) -> bool:
-        requested = self.use_coverage or os.environ.get("CIRQUE_COVERAGE") == "1"
-        if not requested:
+        if not self.use_coverage:
             return False
         if self.optimize_size or self.options.build_profile in (
             BuildProfile.RELEASE,
             BuildProfile.RELEASE_SIZE,
         ):
-            if not self._coverage_skip_warned:
-                log.warning(
-                    "Skipping coverage instrumentation for non-debug/size-optimized build %s",
-                    self.identifier,
-                )
-                self._coverage_skip_warned = True
-            return False
+            raise ValueError(
+                f"Coverage instrumentation is incompatible with release/size-optimized build {self.identifier}"
+            )
         return True
 
     def _gradle_coverage_flags(self) -> list[str]:
         if self._coverage_enabled():
             return ["-PcirqueCoverage=true"]
-        if os.environ.get("CIRQUE_COVERAGE") == "1":
-            return ["-PcirqueCoverage=false"]
         return []
 
     def _get_sdk_manager_paths(self):
