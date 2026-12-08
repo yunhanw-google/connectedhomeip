@@ -803,45 +803,12 @@ class TestCHIPTestBase(unittest.TestCase):
         home.non_ap_devices = [{"id": "dev-00000000-xxxx", "type": "android_emulator"}]
         with tempfile.TemporaryDirectory() as tmpdir, \
                 mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "1", "DEVICE_LOG_DIR": tmpdir}), \
-                mock.patch.object(home, "_save_thread_network_keys", side_effect=self.mod._TestTerminated):
+                mock.patch.object(home, "collect_android_coverage", side_effect=self.mod._TestTerminated):
             with self.assertRaises(self.mod._TestTerminated):
                 home.save_device_logs(deadline=None)
             saved_logs = list(Path(tmpdir).glob("android_emulator-*-dev-0000.log"))
             self.assertEqual(len(saved_logs), 1)
             self.assertIn(b"ready for action", saved_logs[0].read_bytes())
-
-    def test_save_thread_network_keys_bounds_timeout_and_omits_default_key_on_failure(self):
-        home = self._make_home()
-        home.thread_devices = [{"id": "dev-00000000-xxxx", "type": "ThreadBorderRouter"}]
-        home._cleanup_deadline = time.monotonic() + 3.0
-        seen_timeouts = []
-
-        def _failing_exec(device_id, cmd, **kwargs):
-            seen_timeouts.append(kwargs.get("timeout"))
-            raise RuntimeError("ot-ctl failed")
-
-        with tempfile.TemporaryDirectory() as tmpdir, \
-                mock.patch.dict(os.environ, {"CIRQUE_PCAP_DIR": tmpdir}), \
-                mock.patch.object(home, "execute_device_cmd", side_effect=_failing_exec):
-            # Provide a fake cirque.pcap.thread_keys module if cirque isn't on sys.path.
-            fake_thread_keys = mock.MagicMock()
-            fake_thread_keys.parse_ot_ctl_output.return_value = {}
-            with mock.patch.dict(
-                sys.modules,
-                {
-                    "cirque": mock.MagicMock(),
-                    "cirque.pcap": mock.MagicMock(),
-                    "cirque.pcap.thread_keys": fake_thread_keys,
-                },
-            ), self.assertLogs(home.logger, level="WARNING") as logs:
-                home._save_thread_network_keys(tmpdir)
-
-            self.assertEqual(len(seen_timeouts), 1)
-            self.assertIsNotNone(seen_timeouts[0])
-            self.assertLessEqual(seen_timeouts[0], 3.0)
-            fake_thread_keys.write_thread_key_files.assert_not_called()
-            self.assertFalse((Path(tmpdir) / "thread_network_key.txt").exists())
-            self.assertIn("Failed to query Thread active dataset", "\n".join(logs.output))
 
     def test_execute_device_cmd_with_none_logger_succeeds(self):
         home = self._make_home()
@@ -903,14 +870,11 @@ class TestCHIPTestBase(unittest.TestCase):
         home.non_ap_devices = [{"id": "dev-00000000-xxxx", "type": "android_emulator"}]
         with tempfile.TemporaryDirectory() as tmpdir, \
                 mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "1", "DEVICE_LOG_DIR": tmpdir}), \
-                mock.patch.object(home, "_save_thread_network_keys") as keys_mock, \
                 mock.patch.object(home, "collect_android_coverage") as cov_mock:
             home.save_device_logs(deadline=time.monotonic() + 5.0)
-            keys_mock.assert_not_called()
             cov_mock.assert_not_called()
 
             home.save_device_logs(deadline=None)
-            keys_mock.assert_called_once_with(tmpdir)
             cov_mock.assert_called_once()
 
     def test_collect_android_coverage_silences_outer_adb_shell_stderr(self):

@@ -43,7 +43,7 @@ REQUEST_TIMEOUT_SEC = 600
 CLEANUP_TOTAL_TIMEOUT_SEC = 25
 # Minimum time reserved within CLEANUP_TOTAL_TIMEOUT_SEC for destroy_home().
 DESTROY_HOME_TIMEOUT_SEC = 10
-# Per-command timeout cap for optional teardown exports (Thread keys, Android coverage).
+# Per-command timeout cap for optional teardown exports (Android coverage).
 OPTIONAL_CLEANUP_CMD_TIMEOUT_SEC = 15
 _COV_B64_BEGIN = "___COV_B64_BEGIN___"
 _COV_B64_END = "___COV_B64_END___"
@@ -634,78 +634,6 @@ class CHIPVirtualHome:
         payload = re.sub(r"[\r\n\s]+", "", "".join(lines[begin_idx + 1:end_idx]))
         return payload or None
 
-    def _save_thread_network_keys(self, log_dir, deadline: float | None = None):
-        out_dir = os.environ.get("CIRQUE_PCAP_DIR") or log_dir
-        if not out_dir or not os.path.isdir(out_dir):
-            return
-        candidates = list(getattr(self, "thread_devices", []) or [])
-        seen_ids = {d.get("id") for d in candidates if isinstance(d, dict)}
-        for dev in getattr(self, "non_ap_devices", []) or []:
-            if isinstance(dev, dict) and dev.get("id") not in seen_ids:
-                if dev.get("type") == "ThreadBorderRouter" or "Thread" in str(
-                    dev.get("capability", "")
-                ):
-                    candidates.append(dev)
-                    seen_ids.add(dev.get("id"))
-        if not candidates:
-            return
-        try:
-            from cirque.pcap.thread_keys import parse_ot_ctl_output, write_thread_key_files
-        except ImportError:
-            return
-
-        parsed = {}
-        for dev in candidates:
-            dev_id = dev.get("id") if isinstance(dev, dict) else None
-            if not dev_id:
-                continue
-            cmd_timeout = self._optional_cmd_timeout(deadline)
-            if cmd_timeout is None:
-                if self.logger is not None:
-                    self.logger.warning("Cleanup deadline reached; skipping Thread network key export")
-                return
-            try:
-                res = self.execute_device_cmd(
-                    dev_id,
-                    'sh -c "ot-ctl dataset active -x 2>/dev/null; '
-                    'ot-ctl dataset active 2>/dev/null; '
-                    'ot-ctl networkkey 2>/dev/null"',
-                    timeout=cmd_timeout,
-                )
-                raw_out = res.get("output", "") if isinstance(res, dict) else ""
-                info = parse_ot_ctl_output(raw_out)
-                if info.get("network_key"):
-                    parsed = info
-                    break
-            except Exception as exc:
-                if self.logger is not None:
-                    self.logger.warning(
-                        "Failed to query Thread active dataset on %s: %s",
-                        self.get_device_pretty_id(dev_id),
-                        exc,
-                    )
-                continue
-
-        if not parsed.get("network_key"):
-            if self.logger is not None:
-                self.logger.warning(
-                    "Could not query active Thread network key from any candidate device; skipping key file export"
-                )
-            return
-
-        try:
-            write_thread_key_files(
-                out_dir,
-                network_key=parsed["network_key"],
-                pan_id=parsed.get("pan_id"),
-                ext_pan_id=parsed.get("ext_pan_id", ""),
-                channel=parsed.get("channel"),
-                dataset_tlvs_hex=parsed.get("dataset_tlvs_hex", ""),
-            )
-        except (OSError, ValueError) as exc:
-            if self.logger is not None:
-                self.logger.warning("Failed to save Thread network keys: %s", exc)
-
     def collect_android_coverage(self, device_id: str, packages: tuple[str, ...] | list[str],
                                  deadline: float | None = None) -> None:
         """Broadcasts DUMP_COVERAGE and pulls .ec/.profraw files when CIRQUE_COVERAGE=1."""
@@ -834,7 +762,7 @@ class CHIPVirtualHome:
             os.makedirs(log_dir, exist_ok=True)
 
         # Save primary device logs first so a SIGTERM (_TestTerminated) during
-        # optional coverage or Thread key export never drops device logs.
+        # optional coverage export never drops device logs.
         for device in self.non_ap_devices:
             if deadline is not None and time.monotonic() >= deadline:
                 if self.logger is not None:
@@ -859,7 +787,6 @@ class CHIPVirtualHome:
                 fp.write(ret_log)
 
         if log_dir is not None and deadline is None and self._cleanup_deadline is None:
-            self._save_thread_network_keys(log_dir)
             if os.environ.get("CIRQUE_COVERAGE") == "1":
                 for device in self.non_ap_devices:
                     if device.get("type") == "android_emulator":
