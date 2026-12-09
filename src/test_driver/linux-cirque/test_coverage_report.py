@@ -288,6 +288,22 @@ class TestCoverageReport(unittest.TestCase):
             self.assertNotIn("/__w/", normalized)
             self.assertNotIn("/home/runner/work/", normalized)
 
+    def test_canonicalize_lcov_symlinks_preserves_backslashes_in_chip_root(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chip_root = Path(tmpdir) / r"repo\1\g<0>"
+            chip_root.mkdir()
+            raw_info = Path(tmpdir) / "lcov_raw.info"
+            raw_info.write_text(
+                "TN:\n"
+                "SF:/__w/myfork/myfork/src/app/Server.cpp\n"
+                "DA:1,1\n"
+                "end_of_record\n"
+            )
+            canonicalize_lcov_symlinks(raw_info, chip_root)
+            normalized = raw_info.read_text()
+            resolved = chip_root.resolve()
+            self.assertIn(f"SF:{resolved}/src/app/Server.cpp\n", normalized)
+
     def test_sanitize_lcov_3_field_fn_record_and_drops_matching_fnda(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             src_file = Path(tmpdir) / "Server.cpp"
@@ -882,6 +898,34 @@ class TestRunWithSupportedIgnoreErrors(unittest.TestCase):
         calls = self.calls.read_text().splitlines()
         self.assertEqual(len(calls), 2)
         self.assertIn(r"ws\#1\$a\@b&c", calls[0])
+
+    def test_run_genhtml_uses_fork_agnostic_ci_prefix_and_github_workspace(self):
+        from helper.coverage_report import _run_genhtml  # noqa: E402 isort:skip
+        chip_root = self.root / "local_checkout"
+        chip_root.mkdir(parents=True)
+        html_dir = self.root / "html"
+        html_dir.mkdir()
+        (html_dir / "index.html").write_text("<html></html>")
+        self._tool("exit 0\n")
+        saved_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{self.root}{os.pathsep}{saved_path}"
+        try:
+            with mock.patch.dict(
+                os.environ, {"GITHUB_WORKSPACE": "/custom/ci/fork_repo"}, clear=False
+            ):
+                _run_genhtml(
+                    self.root / "lcov.info",
+                    html_dir,
+                    [],
+                    timeout=60,
+                    chip_root=chip_root,
+                )
+        finally:
+            os.environ["PATH"] = saved_path
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+        self.assertIn("/__w/[^/]+/[^/]+|/home/runner/work/[^/]+/[^/]+", calls[0])
+        self.assertIn("/custom/ci/fork_repo", calls[0])
 
 
 class TestLcovParallelDetection(unittest.TestCase):

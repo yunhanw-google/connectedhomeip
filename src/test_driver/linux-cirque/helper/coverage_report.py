@@ -471,7 +471,7 @@ def canonicalize_lcov_symlinks(raw_info: Path, chip_root: Path) -> None:
             # (e.g. /__w/connectedhomeip/connectedhomeip/...) to chip_root.
             path = re.sub(
                 r"^(/__w/[^/]+/[^/]+|/home/runner/work/[^/]+/[^/]+)(?=/|$)",
-                chip_root_str,
+                lambda _m: chip_root_str,
                 path,
             )
             path = re.sub(r"/examples/.+?/third_party/connectedhomeip/", "/", path)
@@ -652,9 +652,6 @@ LLVM_COVERAGE_BINARIES = [
     "out/arm-silabs/chip-silabs-lighting-app",
     "out/arm-silabs-thread/chip-silabs-lit-icd-app",
     "out/arm-silabs-thread/chip-silabs-lock-app",
-    "out/android-x64-chip-tool/lib/jni/x86_64/libCHIPController.so",
-    "out/android-x64-tv-casting-app/lib/jni/x86_64/libTvCastingApp.so",
-    "out/android-x64-tv-server/lib/jni/x86_64/libTvApp.so",
 ]
 
 
@@ -741,7 +738,7 @@ def append_llvm_profraw_coverage(
         return False
 
     binaries = [chip_root / b for b in LLVM_COVERAGE_BINARIES]
-    for so in chip_root.glob("out/android-*/lib/jni/*/*.so"):
+    for so in sorted(chip_root.glob("out/android-*/lib/jni/*/*.so")):
         if so not in binaries:
             binaries.append(so)
 
@@ -1030,16 +1027,16 @@ def append_jacoco_ec_coverage(
 
     t_jacoco = time.monotonic()
     class_dirs = []
-    for d in chip_root.glob("out/android-*/**/classes"):
+    for d in sorted(chip_root.glob("out/android-*/**/classes")):
         if _is_uninstrumented_class_dir(d):
             class_dirs.append(str(d))
-    for d in chip_root.glob("out/android-*/**/kotlin-classes/debug"):
+    for d in sorted(chip_root.glob("out/android-*/**/kotlin-classes/debug")):
         if _is_uninstrumented_class_dir(d):
             class_dirs.append(str(d))
-    for d in chip_root.glob("examples/**/classes"):
+    for d in sorted(chip_root.glob("examples/**/classes")):
         if _is_uninstrumented_class_dir(d):
             class_dirs.append(str(d))
-    for d in chip_root.glob("examples/**/kotlin-classes/debug"):
+    for d in sorted(chip_root.glob("examples/**/kotlin-classes/debug")):
         if _is_uninstrumented_class_dir(d):
             class_dirs.append(str(d))
 
@@ -1064,7 +1061,7 @@ def append_jacoco_ec_coverage(
         "src/controller/java/src",
         "src/controller/java/generated/java",
     ]:
-        for d in chip_root.glob(p):
+        for d in sorted(chip_root.glob(p)):
             source_dirs.append(str(d))
 
     jacoco_cli_jar: Path | None = None
@@ -1338,15 +1335,28 @@ def _run_genhtml(
             .replace("$", "\\$")
             .replace("@", "\\@")
         )
-        for ci_prefix in (
-            "/__w/connectedhomeip/connectedhomeip",
-            "/home/runner/work/connectedhomeip/connectedhomeip",
+        base_genhtml_cmd.extend(
+            [
+                "--substitute",
+                f"s#^(/__w/[^/]+/[^/]+|/home/runner/work/[^/]+/[^/]+)(?=/|$)#{escaped_root}#",
+            ]
+        )
+        gh_workspace = os.environ.get("GITHUB_WORKSPACE", "").rstrip("/")
+        if (
+            gh_workspace
+            and gh_workspace != resolved_root
+            and not re.match(
+                r"^(/__w/[^/]+/[^/]+|/home/runner/work/[^/]+/[^/]+)$",
+                gh_workspace,
+            )
         ):
-            if resolved_root != ci_prefix:
-                escaped_prefix = ci_prefix.replace("#", "\\#")
-                base_genhtml_cmd.extend(
-                    ["--substitute", f"s#{escaped_prefix}#{escaped_root}#g"]
-                )
+            escaped_ws = re.escape(gh_workspace).replace("#", "\\#")
+            base_genhtml_cmd.extend(
+                [
+                    "--substitute",
+                    f"s#^{escaped_ws}(?=/|$)#{escaped_root}#",
+                ]
+            )
     genhtml_cmd = [*base_genhtml_cmd, *parallel_args]
     try:
         res = run_with_supported_ignore_errors(

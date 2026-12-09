@@ -153,6 +153,23 @@ class TestAndroidBuilderCoverage(unittest.TestCase):
                 self.assertFalse(builder._coverage_enabled())
                 self.assertEqual(builder._gradle_coverage_flags(), [])
 
+    def test_gradle_coverage_script_has_no_ambient_env_fallback(self):
+        gradle_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "..",
+                "..",
+                "examples",
+                "android",
+                "cirque-coverage.gradle",
+            )
+        )
+        with open(gradle_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn("gradleProperty('cirqueCoverage')", content)
+        self.assertNotIn("environmentVariable('CIRQUE_COVERAGE')", content)
+
     def test_coverage_conflicts_with_size_optimized_or_release_fail_fast(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             builder = self._make_builder(

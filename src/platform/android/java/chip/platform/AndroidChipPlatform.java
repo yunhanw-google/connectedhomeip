@@ -26,9 +26,10 @@ public final class AndroidChipPlatform {
   /**
    * Flushes native LLVM coverage profile counters to {@code profilePath}.
    *
-   * <p>Calls are serialized internally because LLVM's profile runtime uses process-global output
-   * filename state. Returns {@code false} when {@code profilePath} is null or empty, no CHIP native
-   * library is loaded, or the binary was not built with coverage instrumentation.
+   * <p>Calls are serialized internally to prevent concurrent profile buffer allocations and
+   * concurrent writes to the same output path (the JNI implementation writes via {@code
+   * __llvm_profile_write_buffer}). Returns {@code false} when {@code profilePath} is null or empty,
+   * no CHIP native library is loaded, or the binary was not built with coverage instrumentation.
    */
   public static boolean flushCoverageProfile(String profilePath) {
     if (profilePath == null || profilePath.isEmpty()) {

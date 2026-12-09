@@ -46,11 +46,12 @@ public final class CoverageDumpHelper {
   }
 
   private static final ExecutorService DUMP_EXECUTOR =
-      Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "cirque-coverage-dump");
-        thread.setDaemon(true);
-        return thread;
-      });
+      Executors.newSingleThreadExecutor(
+          runnable -> {
+            Thread thread = new Thread(runnable, "cirque-coverage-dump");
+            thread.setDaemon(true);
+            return thread;
+          });
 
   private CoverageDumpHelper() {}
 
@@ -74,13 +75,14 @@ public final class CoverageDumpHelper {
             ? context.getApplicationContext()
             : context;
     try {
-      DUMP_EXECUTOR.execute(() -> {
-        try {
-          handleDumpBroadcast(appContext, intent, allowedActions, flushNative);
-        } finally {
-          pendingResult.finish();
-        }
-      });
+      DUMP_EXECUTOR.execute(
+          () -> {
+            try {
+              handleDumpBroadcast(appContext, intent, allowedActions, flushNative);
+            } finally {
+              pendingResult.finish();
+            }
+          });
     } catch (RuntimeException e) {
       Log.e(TAG, "Failed to schedule async coverage dump", e);
       pendingResult.finish();

@@ -255,7 +255,6 @@ android.sourceSets.debug.java.srcDirs += cirqueCoverageHelperSrcDir
 
 def enableCirqueCoverage = providers.gradleProperty('cirqueCoverage')
     .map { it.toBoolean() }
-    .orElse(providers.environmentVariable('CIRQUE_COVERAGE').map { it == '1' })
     .getOrElse(false)
 
 if (enableCirqueCoverage) {

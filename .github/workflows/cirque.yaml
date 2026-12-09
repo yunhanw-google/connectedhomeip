@@ -703,6 +703,7 @@ jobs:
                   if [[ ! -x out/debug/standalone/chip-all-clusters-app ]]; then
                     integrations/docker/images/stage-2/chip-build-cirque/run.sh \
                       --env GITHUB_ACTION_RUN=1 \
+                      --env CIRQUE_COVERAGE=1 \
                       -- sh -c " \
                          git config --global --add safe.directory '*' \
                          && rm -rf .environment \

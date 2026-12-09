@@ -599,15 +599,27 @@ class TestCHIPTestBase(unittest.TestCase):
                     "dev-00000000-xxxx",
                     f"{repo_dir}/out/debug/standalone/chip-tool onoff on 1 1",
                 )
+                home.execute_device_cmd(
+                    "dev-00000000-xxxx",
+                    "cd /tmp && python3 script.py",
+                )
+                home.execute_device_cmd(
+                    "dev-00000000-xxxx",
+                    "FOO=1 chip-tool onoff on 1 1",
+                )
                 home.execute_device_cmd("dev-00000000-xxxx", "ot-ctl state")
 
         cmd_reqs = [p for p in self.state["requests"] if p.startswith("/device_cmd/")]
-        self.assertEqual(len(cmd_reqs), 3)
+        self.assertEqual(len(cmd_reqs), 5)
         self.assertIn("CHIPCirqueDaemon.py%20--%20run%20env%20GCOV_PREFIX=", cmd_reqs[0])
         self.assertIn("GCOV_PREFIX_STRIP=3", cmd_reqs[0])
-        self.assertIn("/env%20GCOV_PREFIX=", cmd_reqs[1])
-        self.assertIn("GCOV_PREFIX_STRIP=3", cmd_reqs[1])
-        self.assertNotIn("GCOV_PREFIX=", cmd_reqs[2])
+        self.assertIn("/export%20GCOV_PREFIX=", cmd_reqs[1])
+        self.assertIn("GCOV_PREFIX_STRIP=3;%20", cmd_reqs[1])
+        self.assertIn("/export%20GCOV_PREFIX=", cmd_reqs[2])
+        self.assertIn("GCOV_PREFIX_STRIP=3;%20cd%20", cmd_reqs[2])
+        self.assertIn("/export%20GCOV_PREFIX=", cmd_reqs[3])
+        self.assertIn("GCOV_PREFIX_STRIP=3;%20FOO=1%20chip-tool", cmd_reqs[3])
+        self.assertNotIn("GCOV_PREFIX=", cmd_reqs[4])
 
     def test_collect_android_coverage_suppresses_base64_log_output(self):
         import base64

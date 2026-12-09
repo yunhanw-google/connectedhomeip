@@ -285,15 +285,16 @@ class CHIPVirtualHome:
                 os.path.join(os.path.dirname(__file__), "../../../..")
             )
             if not repo_dir.startswith("/__w/") and os.path.isdir(os.path.join(repo_dir, "out/debug")):
-                gcov_env = f"env GCOV_PREFIX={shlex.quote(repo_dir)} GCOV_PREFIX_STRIP=3 "
+                quoted_repo_dir = shlex.quote(repo_dir)
                 if "CHIPCirqueDaemon.py -- run " in cmd:
+                    gcov_env = f"env GCOV_PREFIX={quoted_repo_dir} GCOV_PREFIX_STRIP=3 "
                     cmd = cmd.replace(
                         "CHIPCirqueDaemon.py -- run ",
                         f"CHIPCirqueDaemon.py -- run {gcov_env}",
                         1,
                     )
                 elif any(tok in cmd for tok in (repo_dir, "out/debug", "python3", "chip-")):
-                    cmd = f"{gcov_env}{cmd}"
+                    cmd = f"export GCOV_PREFIX={quoted_repo_dir} GCOV_PREFIX_STRIP=3; {cmd}"
         if self.logger is not None:
             self.logger.info("device: %s exec: %s", self.get_device_pretty_id(device_id), cmd)
         req_timeout = REQUEST_TIMEOUT_SEC if timeout is None else timeout
