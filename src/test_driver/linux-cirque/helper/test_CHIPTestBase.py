@@ -579,6 +579,112 @@ class TestCHIPTestBase(unittest.TestCase):
                 mock.call("dev-00000000-xxxx", "rm -f /run/wpa_supplicant/wlan0 /var/run/wpa_supplicant/wlan0", check=True),
             )
 
+    def test_execute_device_cmd_injects_gcov_prefix_for_daemon_and_foreground(self):
+        import shlex
+        from urllib.parse import unquote
+
+        home = self._make_home()
+        self.state["device_cmd_response"] = {"return_code": 0, "output": "ok\n"}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir = Path(tmpdir) / "repo"
+            (repo_dir / "out" / "debug").mkdir(parents=True)
+            env = {
+                "CIRQUE_COVERAGE": "1",
+                "GITHUB_ACTION_RUN": "1",
+                "REPO_DIR": str(repo_dir),
+            }
+            with mock.patch.dict(os.environ, env):
+                home.execute_device_cmd(
+                    "dev-00000000-xxxx",
+                    f"CHIPCirqueDaemon.py -- run {repo_dir}/out/debug/standalone/chip-lighting-app",
+                )
+                home.execute_device_cmd(
+                    "dev-00000000-xxxx",
+                    f"{repo_dir}/out/debug/standalone/chip-tool onoff on 1 1",
+                )
+                home.execute_device_cmd(
+                    "dev-00000000-xxxx",
+                    'sh -c "nohup python3 -u /tmp/helper.py & echo $! > /tmp/helper.pid"',
+                )
+                home.execute_device_cmd(
+                    "dev-00000000-xxxx",
+                    "FOO=1 chip-tool onoff on 1 1",
+                )
+                home.execute_device_cmd("dev-00000000-xxxx", "ot-ctl state")
+
+        cmd_reqs = [p for p in self.state["requests"] if p.startswith("/device_cmd/")]
+        self.assertEqual(len(cmd_reqs), 5)
+        prefix = "/device_cmd/home-1/dev-00000000-xxxx/"
+        decoded_cmds = [unquote(p.removeprefix(prefix).split("?", 1)[0]) for p in cmd_reqs]
+        argvs = [shlex.split(c) for c in decoded_cmds]
+        expected_env = [f"GCOV_PREFIX={repo_dir}", "GCOV_PREFIX_STRIP=3"]
+        # Match Docker SDK container.exec_run(cmd): string cmds are split via shlex without a shell.
+        self.assertEqual(
+            argvs[0],
+            ["CHIPCirqueDaemon.py", "--", "run", "env", *expected_env, f"{repo_dir}/out/debug/standalone/chip-lighting-app"],
+        )
+        self.assertEqual(
+            argvs[1],
+            ["env", *expected_env, f"{repo_dir}/out/debug/standalone/chip-tool", "onoff", "on", "1", "1"],
+        )
+        self.assertEqual(
+            argvs[2],
+            ["env", *expected_env, "sh", "-c", "nohup python3 -u /tmp/helper.py & echo $! > /tmp/helper.pid"],
+        )
+        self.assertEqual(
+            argvs[3],
+            ["env", *expected_env, "FOO=1", "chip-tool", "onoff", "on", "1", "1"],
+        )
+        self.assertEqual(argvs[4], ["ot-ctl", "state"])
+
+    def test_cirque_restart_remote_device_honors_coverage_env(self):
+        scripts_dir = str(Path(__file__).resolve().parents[3] / "controller" / "python" / "tests" / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import cirque_restart_remote_device as restart_mod
+
+        executed_cmds = []
+
+        class _FakeSSHClient:
+            def set_missing_host_key_policy(self, policy):
+                pass
+
+            def connect(self, *args, **kwargs):
+                pass
+
+            def exec_command(self, cmd):
+                executed_cmds.append(cmd)
+                fake_stdout = mock.MagicMock()
+                fake_stdout.read.return_value = b""
+                return None, fake_stdout, None
+
+            def close(self):
+                pass
+
+        fake_paramiko = mock.MagicMock()
+        fake_paramiko.SSHClient.side_effect = _FakeSSHClient
+
+        with mock.patch.object(restart_mod, "paramiko", fake_paramiko, create=True), \
+                mock.patch.object(restart_mod.time, "sleep"):
+            with mock.patch.dict(
+                os.environ,
+                {"CIRQUE_COVERAGE": "1", "GCOV_PREFIX": "/tmp/cov", "GCOV_PREFIX_STRIP": "3"},
+                clear=False,
+            ):
+                executed_cmds.clear()
+                restart_mod.restartRemoteDevice("127.0.0.1", 22, "root", "admin", "standalone/app", "--thread").run()
+                restart_cmd = executed_cmds[-1]
+                self.assertNotIn("gdb ", restart_cmd)
+                self.assertIn("env GCOV_PREFIX=/tmp/cov GCOV_PREFIX_STRIP=3 ", restart_cmd)
+
+            with mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "0"}, clear=False):
+                os.environ.pop("GCOV_PREFIX", None)
+                os.environ.pop("GCOV_PREFIX_STRIP", None)
+                executed_cmds.clear()
+                restart_mod.restartRemoteDevice("127.0.0.1", 22, "root", "admin", "standalone/app", "--thread").run()
+                restart_cmd = executed_cmds[-1]
+                self.assertIn("gdb -batch", restart_cmd)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

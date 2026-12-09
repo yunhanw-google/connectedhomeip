@@ -43,6 +43,23 @@ CLEANUP_TOTAL_TIMEOUT_SEC = 25
 DESTROY_HOME_TIMEOUT_SEC = 10
 
 
+def gdb_prefix(gdb_cmd: str) -> str:
+    """Returns gdb_cmd with a trailing space unless CIRQUE_COVERAGE=1."""
+    return "" if os.environ.get("CIRQUE_COVERAGE") == "1" else f"{gdb_cmd} "
+
+
+def coverage_env_prefix() -> str:
+    """Returns a shell env prefix forwarding coverage vars when CIRQUE_COVERAGE=1."""
+    parts = []
+    if os.environ.get("CIRQUE_COVERAGE") == "1":
+        parts.append("CIRQUE_COVERAGE=1")
+        for var in ("GCOV_PREFIX", "GCOV_PREFIX_STRIP"):
+            val = os.environ.get(var)
+            if val:
+                parts.append(f"{var}={shlex.quote(val)}")
+    return f"env {' '.join(parts)} " if parts else ""
+
+
 class _RequestDeadlineExceeded(requests.exceptions.Timeout):
     """Raised when an HTTP request exceeds its wall-clock deadline."""
 
@@ -253,6 +270,27 @@ class CHIPVirtualHome:
         """Execute a device command, optionally requiring a successful exit status."""
         if stream and check:
             raise ValueError("Exit status checking requires a non-streaming command")
+        if (
+            os.environ.get("CIRQUE_COVERAGE") == "1"
+            and os.environ.get("GITHUB_ACTION_RUN") == "1"
+            and "GCOV_PREFIX=" not in cmd
+        ):
+            repo_dir = os.environ.get("REPO_DIR") or os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "../../../..")
+            )
+            if not repo_dir.startswith("/__w/") and os.path.isdir(os.path.join(repo_dir, "out/debug")):
+                # Cirque's /device_cmd passes cmd directly to Docker container.exec_run()
+                # without a shell or environment kwarg, so argv[0] must be a real executable
+                # (never a shell builtin like `export`).
+                gcov_env = f"env GCOV_PREFIX={shlex.quote(repo_dir)} GCOV_PREFIX_STRIP=3 "
+                if "CHIPCirqueDaemon.py -- run " in cmd:
+                    cmd = cmd.replace(
+                        "CHIPCirqueDaemon.py -- run ",
+                        f"CHIPCirqueDaemon.py -- run {gcov_env}",
+                        1,
+                    )
+                elif any(tok in cmd for tok in (repo_dir, "out/debug", "python3", "chip-")):
+                    cmd = f"{gcov_env}{cmd}"
         self.logger.info("device: %s exec: %s", self.get_device_pretty_id(device_id), cmd)
         ret = requests.get(self._build_request_url('device_cmd', [self.home_id, device_id, cmd]),
                            params={'stream': stream},

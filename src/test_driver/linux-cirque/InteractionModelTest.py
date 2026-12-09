@@ -18,7 +18,7 @@ limitations under the License.
 import logging
 import sys
 
-from helper.CHIPTestBase import CHIPVirtualHome
+from helper.CHIPTestBase import CHIPVirtualHome, gdb_prefix
 from helper.paths import CHIP_IM_INITIATOR_ESC, CHIP_IM_RESPONDER_ESC, CHIP_REPO_STR
 
 logger = logging.getLogger('CHIPInteractionModelTest')
@@ -79,8 +79,9 @@ class TestInteractionModel(CHIPVirtualHome):
         req_device_id = req_ids[0]
 
         for _id in resp_ids:
+            prefix = gdb_prefix('gdb -batch -return-child-result -q -ex run -ex bt --args')
             self.execute_device_cmd(
-                _id, f"CHIPCirqueDaemon.py -- run gdb -batch -return-child-result -q -ex run -ex bt --args {CHIP_IM_RESPONDER_ESC}")
+                _id, f"CHIPCirqueDaemon.py -- run {prefix}{CHIP_IM_RESPONDER_ESC}")
 
         command = f"gdb -return-child-result -q -ex run -ex bt --args {CHIP_IM_INITIATOR_ESC} {{}}"
 

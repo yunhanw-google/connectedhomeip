@@ -28,6 +28,7 @@ from cirque.virtual_wifi.lease import wait_for_device_wlan0_ipv4
 from helper.AndroidCirqueTestBase import (CHIPTOOL_LOGCAT_FILTER_CMD, DEFAULT_ANDROID_RUNNER_IMAGE, DEFAULT_BOOT_TIMEOUT_SEC,
                                           DEFAULT_CIRQUE_URL, DEFAULT_COMMISSION_TIMEOUT_SEC, REQUEST_TIMEOUT_SEC,
                                           AndroidCirqueTestBase, CommissioningInteractionResult, check_android_preconditions)
+from helper.CHIPTestBase import gdb_prefix
 from helper.paths import CHIP_ALL_CLUSTERS_APP_ESC, CHIP_REPO_STR, CHIP_TOOL_APK_PATH
 
 logger = logging.getLogger('AndroidBleThreadMobileDeviceTest')
@@ -650,7 +651,7 @@ class TestAndroidBleThreadMobileDevice(AndroidCirqueTestBase):
             host_libs_dir = shlex.quote(f'{CHIP_REPO_STR}/out/host_libs')
         # URL-safe base64 avoids '/' runs that the Cirque /device_cmd/<path:cmd> route would collapse.
         b64_joiner = base64.urlsafe_b64encode(THREAD_END_DEVICE_JOINER_HELPER.encode('utf-8')).decode('ascii')
-        gdb_wrapper = (
+        gdb_wrapper = gdb_prefix(
             "gdb -batch -return-child-result -q -ex 'set pagination off' -ex"
             " run -ex 'thread apply all bt' --args"
         )
@@ -670,7 +671,7 @@ class TestAndroidBleThreadMobileDevice(AndroidCirqueTestBase):
                 server_id,
                 'CHIPCirqueDaemon.py -- run sh -c "env'
                 f' LD_LIBRARY_PATH={host_libs_dir} {gdb_wrapper}'
-                f' {CHIP_ALL_CLUSTERS_APP_ESC} --thread --ble-controller {ble_adapt_id}'
+                f'{CHIP_ALL_CLUSTERS_APP_ESC} --thread --ble-controller {ble_adapt_id}'
                 f' --discriminator {TEST_DISCRIMINATOR} 2>&1 | tee -a /tmp/chip-all-clusters.log"',
             )
 

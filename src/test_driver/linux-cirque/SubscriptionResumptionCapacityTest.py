@@ -19,7 +19,7 @@ import logging
 import shlex
 import sys
 
-from helper.CHIPTestBase import CHIPVirtualHome
+from helper.CHIPTestBase import CHIPVirtualHome, coverage_env_prefix, gdb_prefix
 from helper.paths import (CHIP_ALL_CLUSTERS_APP_ESC, CHIP_ALL_CLUSTERS_APP_FRAGMENT, CHIP_REPO_STR,
                           CONTROLLER_TEST_SCRIPTS_DIR_PATH, MATTER_CONTROLLER_INSTALL_WHEELS, MATTER_DEVELOPMENT_PAA_ROOT_CERTS_ESC)
 
@@ -116,8 +116,9 @@ class TestSubscriptionResumptionCapacity(CHIPVirtualHome):
         self.execute_device_cmd(server_device_id, "service ssh start")
         self.execute_device_cmd(
             server_device_id,
-            'CHIPCirqueDaemon.py -- run gdb -batch -return-child-result -q -ex "set pagination off" -ex run '
-            f'-ex "thread apply all bt" --args {CHIP_ALL_CLUSTERS_APP_ESC} --thread --discriminator {TEST_DISCRIMINATOR} '
+            'CHIPCirqueDaemon.py -- run ' +
+            gdb_prefix('gdb -batch -return-child-result -q -ex "set pagination off" -ex run -ex "thread apply all bt" --args')
+            + f'{CHIP_ALL_CLUSTERS_APP_ESC} --thread --discriminator {TEST_DISCRIMINATOR} '
             f'--subscription-capacity {TEST_SUBSCRIPTION_CAPACITY}')
 
         self.reset_thread_devices(server_ids)
@@ -133,7 +134,10 @@ class TestSubscriptionResumptionCapacity(CHIPVirtualHome):
         self.assertEqual(ret1['return_code'], '0',
                          "Test failed: non-zero return code")
 
-        command2 = (f'gdb -batch -return-child-result -q -ex run -ex "thread apply all bt" --args python3 {TEST_SCRIPT_CTRL2_ESC} '
+        cov_env_prefix = coverage_env_prefix()
+
+        command2 = (f'{cov_env_prefix}gdb -batch -return-child-result -q -ex run -ex "thread apply all bt" '
+                    f'--args python3 {TEST_SCRIPT_CTRL2_ESC} '
                     f'-t 300 -a {ethernet_ip} --paa-trust-store-path {MATTER_DEVELOPMENT_PAA_ROOT_CERTS_ESC} '
                     f'--remote-server-app {CHIP_ALL_CLUSTERS_APP_FRAGMENT} --subscription-capacity {TEST_SUBSCRIPTION_CAPACITY}')
         ret2 = self.execute_device_cmd(req_ids[1], command2)

@@ -68,6 +68,9 @@ def _load_android_ble_thread_module():
         chip_test_base.REQUEST_TIMEOUT_SEC = 600
         chip_test_base.DESTROY_HOME_TIMEOUT_SEC = 10
         chip_test_base.TestResult = _FakeTestResult
+        chip_test_base.gdb_prefix = (
+            lambda cmd: '' if os.environ.get('CIRQUE_COVERAGE') == '1' else f'{cmd} '
+        )
         stub_modules.update({
             'helper': helper_pkg,
             'helper.CHIPTestBase': chip_test_base,

@@ -151,6 +151,9 @@ def _make_fake_chip_test_base() -> types.ModuleType:
     chip_test_base.REQUEST_TIMEOUT_SEC = 600
     chip_test_base.DESTROY_HOME_TIMEOUT_SEC = 10
     chip_test_base.TestResult = types.SimpleNamespace(OK=0, TEST_FAILURE=1)
+    chip_test_base.gdb_prefix = (
+        lambda cmd: '' if os.environ.get('CIRQUE_COVERAGE') == '1' else f'{cmd} '
+    )
     return chip_test_base
 
 

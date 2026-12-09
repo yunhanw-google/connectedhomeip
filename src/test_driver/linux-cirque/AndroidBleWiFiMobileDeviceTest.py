@@ -25,6 +25,7 @@ from helper.AndroidCirqueTestBase import (CHIPTOOL_LOGCAT_FILTER_CMD, DEFAULT_AN
                                           DEFAULT_CIRQUE_URL, DEFAULT_COMMISSION_TIMEOUT_SEC, ON_OFF_VALUE_RE, TOGGLE_SUCCESS_RE,
                                           AndroidCirqueTestBase, CommissioningInteractionResult, check_android_preconditions,
                                           find_nonzero_commissioning_error, ping_has_zero_packet_loss)
+from helper.CHIPTestBase import gdb_prefix
 from helper.paths import CHIP_ALL_CLUSTERS_APP_ESC, CHIP_REPO_STR, CHIP_TOOL_APK_PATH
 
 logger = logging.getLogger('AndroidBleWiFiMobileDeviceTest')
@@ -178,7 +179,7 @@ class TestAndroidBleWiFiMobileDevice(AndroidCirqueTestBase):
 
     def _start_wifi_end_devices(self, server_devices, host_libs_dir):
         self._ensure_host_runtime_libs()
-        gdb_wrapper = (
+        gdb_wrapper = gdb_prefix(
             'gdb -batch -return-child-result -q -ex "set pagination off"'
             ' -ex run -ex "thread apply all bt" --args'
         )
@@ -194,7 +195,7 @@ class TestAndroidBleWiFiMobileDevice(AndroidCirqueTestBase):
             self.execute_device_cmd(
                 server_id,
                 f'CHIPCirqueDaemon.py -- run env LD_LIBRARY_PATH={host_libs_dir} {gdb_wrapper}'
-                f' {CHIP_ALL_CLUSTERS_APP_ESC} --wifi --ble-controller {ble_adapt_id}'
+                f'{CHIP_ALL_CLUSTERS_APP_ESC} --wifi --ble-controller {ble_adapt_id}'
                 f' --discriminator {TEST_DISCRIMINATOR}',
             )
 
