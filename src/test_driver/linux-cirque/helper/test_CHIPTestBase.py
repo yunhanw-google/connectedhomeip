@@ -637,6 +637,214 @@ class TestCHIPTestBase(unittest.TestCase):
         )
         self.assertEqual(argvs[4], ["ot-ctl", "state"])
 
+    def test_collect_android_coverage_suppresses_base64_log_output(self):
+        import base64
+
+        home = self._make_home()
+        payload = base64.b64encode(b"FAKE_COVERAGE_PAYLOAD").decode("ascii")
+        framed = f"{self.mod._COV_B64_BEGIN}\n{payload}\n{self.mod._COV_B64_END}\n"
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "1", "DEVICE_LOG_DIR": tmpdir}), \
+                mock.patch.object(self.mod.time, "sleep"):
+            responses = [
+                {"return_code": 0, "output": "package:/data/app/pkg.apk\n"},
+                {"return_code": 0, "output": ""},
+                {"return_code": 0, "output": "Broadcast completed\n"},
+                {"return_code": 0, "output": framed},
+                {"return_code": 1, "output": ""},
+            ]
+            call_kwargs = []
+
+            def _fake_exec(device_id, cmd, **kwargs):
+                call_kwargs.append((cmd, kwargs))
+                return responses.pop(0)
+
+            with mock.patch.object(home, "execute_device_cmd", side_effect=_fake_exec):
+                home.collect_android_coverage("dev-00000000-xxxx", ("com.google.chip.chiptool",))
+
+            pull_calls = [(c, kw) for c, kw in call_kwargs if "base64" in c]
+            self.assertEqual(len(pull_calls), 2)
+            self.assertTrue(all(kw.get("log_output") is False for _, kw in pull_calls))
+            self.assertTrue(all("adb exec-out" not in c for c, _ in pull_calls))
+            self.assertTrue(all(c.startswith("sh -c ") for c, _ in pull_calls))
+            self.assertTrue(all("adb shell" in c and "base64 files/" in c for c, _ in pull_calls))
+            out_file = Path(tmpdir) / "dev-0000_com.google.chip.chiptool_coverage.ec"
+            self.assertEqual(out_file.read_bytes(), b"FAKE_COVERAGE_PAYLOAD")
+
+    def test_extract_sentinel_base64_handles_crlf_and_spaces(self):
+        import base64
+
+        raw = b"CRLF_PAYLOAD_BYTES"
+        b64 = base64.b64encode(raw).decode("ascii")
+        framed = (
+            f"noise\r\n"
+            f"{self.mod._COV_B64_BEGIN}\r\n"
+            f"{b64[:8]} \r\n {b64[8:]}\r\n"
+            f"{self.mod._COV_B64_END}\r\n"
+        )
+        extracted = self.mod.CHIPVirtualHome._extract_sentinel_base64(framed)
+        self.assertEqual(extracted, b64)
+        self.assertEqual(base64.b64decode(extracted, validate=True), raw)
+
+    def test_collect_android_coverage_strips_stderr_noise_and_rejects_corrupt_payloads(self):
+        import base64
+
+        home = self._make_home()
+        good_b64 = base64.b64encode(b"CLEAN_BYTES").decode("ascii")
+        noisy_good = (
+            "* daemon not running; starting now at tcp:5037\n"
+            "* daemon started successfully\n"
+            f"{self.mod._COV_B64_BEGIN}\n"
+            f"{good_b64[:6]}\n{good_b64[6:]}\n"
+            f"{self.mod._COV_B64_END}\n"
+            "adb: trailing stderr noise\n"
+        )
+        corrupt_framed = f"{self.mod._COV_B64_BEGIN}\n!!!NOT_BASE64!!!\n{self.mod._COV_B64_END}\n"
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "1", "DEVICE_LOG_DIR": tmpdir}), \
+                mock.patch.object(self.mod.time, "sleep"):
+            responses = [
+                {"return_code": 0, "output": "package:/data/app/pkg.apk\n"},
+                {"return_code": 0, "output": ""},
+                {"return_code": 0, "output": "Broadcast completed\n"},
+                {"return_code": 0, "output": noisy_good},
+                {"return_code": 0, "output": corrupt_framed},
+            ]
+            with mock.patch.object(home, "execute_device_cmd", side_effect=responses):
+                home.collect_android_coverage("dev-00000000-xxxx", ("com.google.chip.chiptool",))
+
+            ec_file = Path(tmpdir) / "dev-0000_com.google.chip.chiptool_coverage.ec"
+            profraw_file = Path(tmpdir) / "dev-0000_com.google.chip.chiptool_coverage.profraw"
+            self.assertEqual(ec_file.read_bytes(), b"CLEAN_BYTES")
+            self.assertFalse(profraw_file.exists())
+
+            # Non-zero exit or missing sentinels must never write an artifact.
+            responses_fail = [
+                {"return_code": 0, "output": "package:/data/app/pkg2.apk\n"},
+                {"return_code": 0, "output": ""},
+                {"return_code": 0, "output": "Broadcast completed\n"},
+                {"return_code": 1, "output": noisy_good},
+                {"return_code": 0, "output": good_b64 + "\n"},
+            ]
+            with mock.patch.object(home, "execute_device_cmd", side_effect=responses_fail):
+                home.collect_android_coverage("dev-00000000-xxxx", ("com.matter.tv.server",))
+            self.assertFalse((Path(tmpdir) / "dev-0000_com.matter.tv.server_coverage.ec").exists())
+            self.assertFalse((Path(tmpdir) / "dev-0000_com.matter.tv.server_coverage.profraw").exists())
+
+    def test_collect_android_coverage_token_and_stale_removal_abort(self):
+        import base64
+        import re
+
+        home = self._make_home()
+        payload = base64.b64encode(b"FRESH_COV").decode("ascii")
+        framed = f"{self.mod._COV_B64_BEGIN}\n{payload}\n{self.mod._COV_B64_END}\n"
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "1", "DEVICE_LOG_DIR": tmpdir}), \
+                mock.patch.object(self.mod.time, "sleep"):
+            cmds = []
+            responses = [
+                # First package: stale rm fails -> must skip broadcast & pull
+                {"return_code": 0, "output": "package:/data/app/pkg1.apk\n"},
+                {"return_code": 1, "output": "rm failed"},
+                # Second package: stale rm succeeds -> broadcast with token & pull token-scoped file
+                {"return_code": 0, "output": "package:/data/app/pkg2.apk\n"},
+                {"return_code": 0, "output": ""},
+                {"return_code": 0, "output": "Broadcast completed\n"},
+                {"return_code": 0, "output": framed},
+                {"return_code": 1, "output": ""},
+            ]
+
+            def _fake_exec(device_id, cmd, **kwargs):
+                cmds.append((cmd, kwargs))
+                return responses.pop(0)
+
+            with mock.patch.object(home, "execute_device_cmd", side_effect=_fake_exec):
+                home.collect_android_coverage(
+                    "dev-00000000-xxxx",
+                    ("com.stale.pkg", "com.fresh.pkg"),
+                )
+
+            self.assertFalse(any("com.stale.pkg.DUMP_COVERAGE" in c for c, _ in cmds))
+            bcast_cmds = [c for c, _ in cmds if "com.fresh.pkg.DUMP_COVERAGE" in c]
+            self.assertEqual(len(bcast_cmds), 1)
+            m = re.search(r"--es coverage_token ([0-9a-f]{12})", bcast_cmds[0])
+            self.assertIsNotNone(m)
+            token = m.group(1)
+            pull_cmds = [c for c, _ in cmds if "base64" in c]
+            self.assertTrue(any(f"files/coverage_{token}.ec" in c for c in pull_cmds))
+            self.assertTrue(any(f"files/coverage_{token}.profraw" in c for c in pull_cmds))
+            # Every command must have a bounded timeout <= OPTIONAL_CLEANUP_CMD_TIMEOUT_SEC
+            for _, kw in cmds:
+                self.assertIsNotNone(kw.get("timeout"))
+                self.assertLessEqual(kw["timeout"], self.mod.OPTIONAL_CLEANUP_CMD_TIMEOUT_SEC)
+            self.assertEqual(
+                (Path(tmpdir) / "dev-0000_com.fresh.pkg_coverage.ec").read_bytes(),
+                b"FRESH_COV",
+            )
+
+    def test_collect_android_coverage_skips_package_on_broadcast_failure(self):
+        import base64
+
+        home = self._make_home()
+        payload = base64.b64encode(b"OK_COV").decode("ascii")
+        framed = f"{self.mod._COV_B64_BEGIN}\n{payload}\n{self.mod._COV_B64_END}\n"
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "1", "DEVICE_LOG_DIR": tmpdir}), \
+                mock.patch.object(self.mod.time, "sleep") as sleep_mock:
+            cmds = []
+            responses = [
+                {"return_code": 0, "output": "package:/data/app/fail.apk\n"},
+                {"return_code": 0, "output": ""},
+                {"return_code": 2, "output": "broadcast error"},
+                {"return_code": 0, "output": "package:/data/app/ok.apk\n"},
+                {"return_code": 0, "output": ""},
+                {"return_code": 0, "output": "Broadcast completed\n"},
+                {"return_code": 0, "output": framed},
+                {"return_code": 1, "output": ""},
+            ]
+
+            def _fake_exec(device_id, cmd, **kwargs):
+                cmds.append(cmd)
+                return responses.pop(0)
+
+            with mock.patch.object(home, "execute_device_cmd", side_effect=_fake_exec), \
+                    self.assertLogs(home.logger, level="WARNING") as logs:
+                home.collect_android_coverage(
+                    "dev-00000000-xxxx",
+                    ("com.bcastfail.pkg", "com.bcastok.pkg"),
+                )
+
+            self.assertEqual(len(responses), 0)
+            self.assertFalse(any("com.bcastfail.pkg" in c and "base64" in c for c in cmds))
+            self.assertEqual(sleep_mock.call_count, 1)
+            log_text = "\n".join(logs.output)
+            self.assertIn("com.bcastfail.pkg", log_text)
+            self.assertIn("return_code=2", log_text)
+            self.assertFalse((Path(tmpdir) / "dev-0000_com.bcastfail.pkg_coverage.ec").exists())
+            self.assertEqual(
+                (Path(tmpdir) / "dev-0000_com.bcastok.pkg_coverage.ec").read_bytes(),
+                b"OK_COV",
+            )
+
+    def test_save_device_logs_saves_primary_logs_before_optional_exports(self):
+        home = self._make_home()
+        home.non_ap_devices = [{"id": "dev-00000000-xxxx", "type": "android_emulator"}]
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "1", "DEVICE_LOG_DIR": tmpdir}), \
+                mock.patch.object(home, "collect_android_coverage", side_effect=self.mod._TestTerminated):
+            with self.assertRaises(self.mod._TestTerminated):
+                home.save_device_logs(deadline=None)
+            saved_logs = list(Path(tmpdir).glob("android_emulator-*-dev-0000.log"))
+            self.assertEqual(len(saved_logs), 1)
+            self.assertIn(b"ready for action", saved_logs[0].read_bytes())
+
+    def test_execute_device_cmd_with_none_logger_succeeds(self):
+        home = self._make_home()
+        home.logger = None
+        self.state["device_cmd_response"] = {"return_code": 0, "output": "ok\n"}
+        ret = home.execute_device_cmd("dev-00000000-xxxx", "echo ok")
+        self.assertEqual(ret["return_code"], 0)
+
     def test_cirque_restart_remote_device_honors_coverage_env(self):
         scripts_dir = str(Path(__file__).resolve().parents[3] / "controller" / "python" / "tests" / "scripts")
         if scripts_dir not in sys.path:
@@ -684,6 +892,51 @@ class TestCHIPTestBase(unittest.TestCase):
                 restart_mod.restartRemoteDevice("127.0.0.1", 22, "root", "admin", "standalone/app", "--thread").run()
                 restart_cmd = executed_cmds[-1]
                 self.assertIn("gdb -batch", restart_cmd)
+
+    def test_save_device_logs_skips_optional_collection_under_deadline(self):
+        home = self._make_home()
+        home.non_ap_devices = [{"id": "dev-00000000-xxxx", "type": "android_emulator"}]
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "1", "DEVICE_LOG_DIR": tmpdir}), \
+                mock.patch.object(home, "collect_android_coverage") as cov_mock:
+            home.save_device_logs(deadline=time.monotonic() + 5.0)
+            cov_mock.assert_not_called()
+
+            home.save_device_logs(deadline=None)
+            cov_mock.assert_called_once()
+
+    def test_collect_android_coverage_silences_outer_adb_shell_stderr(self):
+        import shlex
+
+        home = self._make_home()
+        cmds = []
+        responses = [
+            {"return_code": 0, "output": "package:/data/app/pkg.apk\n"},
+            {"return_code": 0, "output": ""},
+            {"return_code": 0, "output": "Broadcast completed\n"},
+            {"return_code": 1, "output": ""},
+            {"return_code": 1, "output": ""},
+        ]
+
+        def _fake_exec(device_id, cmd, **kwargs):
+            cmds.append(cmd)
+            return responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                mock.patch.dict(os.environ, {"CIRQUE_COVERAGE": "1", "DEVICE_LOG_DIR": tmpdir}), \
+                mock.patch.object(self.mod.time, "sleep"), \
+                mock.patch.object(home, "execute_device_cmd", side_effect=_fake_exec):
+            home.collect_android_coverage("dev-00000000-xxxx", ("com.google.chip.chiptool",))
+
+        pull_cmds = [c for c in cmds if "base64" in c]
+        self.assertEqual(len(pull_cmds), 2)
+        for full_cmd in pull_cmds:
+            argv = shlex.split(full_cmd)
+            self.assertEqual(argv[:2], ["sh", "-c"])
+            segments = [seg.strip() for seg in argv[2].split("&&")]
+            self.assertEqual(len(segments), 4)
+            self.assertTrue(segments[2].startswith("adb shell "), segments[2])
+            self.assertTrue(segments[2].endswith(" 2>/dev/null"), segments[2])
 
 
 if __name__ == "__main__":
