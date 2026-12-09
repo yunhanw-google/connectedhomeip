@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fnmatch
 import glob
 import json
 import logging
@@ -26,6 +27,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -930,6 +932,239 @@ def append_llvm_profraw_coverage(
     return True
 
 
+def _is_uninstrumented_class_dir(path: Path) -> bool:
+    """Returns True when path is an uninstrumented app-project classes dir."""
+    parts = path.parts
+    if "instrumented" in parts or "obj" in parts:
+        return False
+    if any(
+        fnmatch.fnmatchcase(part, "instrument*CirqueCoverageClasses")
+        for part in parts
+    ):
+        return False
+    if any(
+        prev == "intermediates" and curr == "classes"
+        for prev, curr in zip(parts, parts[1:])
+    ):
+        return False
+    for idx, part in enumerate(parts):
+        if part == "javac" and idx + 1 < len(parts):
+            variant = parts[idx + 1].lower()
+            if "debug" not in variant or "test" in variant:
+                return False
+    return True
+
+
+def _parse_gradle_bool(value: str) -> bool:
+    """Matches Groovy String.toBoolean() semantics (case-insensitive 'true'/'1'/'y')."""
+    return value.strip().lower() in {"true", "1", "y"}
+
+
+def _matter_gms_enabled(
+    chip_root: Path,
+    matter_enable_gms: bool | None = None,
+) -> bool:
+    """Returns whether CHIPTool's GMS flavor source dir is active (default True).
+
+    Matches ``examples/android/CHIPTool/app/build.gradle``:
+    ``!project.hasProperty('matterEnableGms') || matterEnableGms.toBoolean()``.
+    Prefers the build-time ``# matterEnableGms=<bool>`` header recorded by
+    ``cirque-coverage.gradle`` in CHIPTool's coverage excludes manifest, then
+    falls back to ``examples/android/CHIPTool/gradle.properties``.
+    """
+    if matter_enable_gms is not None:
+        return bool(matter_enable_gms)
+
+    out_root = chip_root / "out"
+    if out_root.is_dir():
+        for manifest in sorted(
+            out_root.glob(
+                "android-*/**/outputs/cirque-coverage/cirque-coverage-excludes.txt"
+            )
+        ):
+            if not manifest.is_file():
+                continue
+            try:
+                text = manifest.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            for raw_line in text.splitlines():
+                line = raw_line.strip()
+                if line.startswith("#") and "matterEnableGms=" in line:
+                    _, _, val = line.partition("matterEnableGms=")
+                    return _parse_gradle_bool(val)
+
+    gradle_props = chip_root / "examples/android/CHIPTool/gradle.properties"
+    if gradle_props.is_file():
+        try:
+            for raw_line in gradle_props.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or line.startswith("!"):
+                    continue
+                key, sep, val = line.partition("=")
+                if sep and key.strip() == "matterEnableGms":
+                    return _parse_gradle_bool(val)
+        except OSError:
+            pass
+
+    return True
+
+
+def _discover_jacoco_class_dirs(chip_root: Path) -> list[str]:
+    """Discovers uninstrumented class dirs only under coverage-built modules."""
+    out_root = chip_root / "out"
+    if not out_root.is_dir():
+        return []
+    module_roots: list[Path] = sorted(
+        {
+            manifest.parents[2]
+            for manifest in out_root.glob(
+                "android-*/**/outputs/cirque-coverage/cirque-coverage-excludes.txt"
+            )
+            if manifest.is_file()
+        }
+    )
+    class_dirs: list[str] = []
+    seen: set[str] = set()
+    for module_root in module_roots:
+        raw_staged = module_root / "outputs" / "cirque-coverage" / "classes"
+        candidates: list[Path] = []
+        if raw_staged.is_dir():
+            candidates.append(raw_staged)
+        else:
+            candidates.extend(
+                sorted(
+                    module_root.glob(
+                        "intermediates/javac/*/compile*JavaWithJavac/classes"
+                    )
+                )
+            )
+            candidates.extend(
+                sorted(module_root.glob("intermediates/javac/*/classes"))
+            )
+            kotlin_debug = module_root / "tmp" / "kotlin-classes" / "debug"
+            if kotlin_debug.is_dir():
+                candidates.append(kotlin_debug)
+        for d in candidates:
+            if d.is_dir() and _is_uninstrumented_class_dir(d):
+                d_str = str(d)
+                if d_str not in seen:
+                    seen.add(d_str)
+                    class_dirs.append(d_str)
+    return class_dirs
+
+
+def append_jacoco_ec_coverage(
+    out_dir,
+    output_dir,
+    chip_root,
+    raw_info,
+    timeout: int | None = None,
+    matter_enable_gms: bool | None = None,
+):
+    ec_files = list((out_dir / "profraw").rglob("*.ec"))
+    if not ec_files:
+        return False
+
+    if timeout is None:
+        timeout = coverage_capture_timeout()
+
+    t_jacoco = time.monotonic()
+    class_dirs = _discover_jacoco_class_dirs(chip_root)
+
+    chiptool_flavor_src = (
+        "examples/android/CHIPTool/app/src/gms/java"
+        if _matter_gms_enabled(chip_root, matter_enable_gms)
+        else "examples/android/CHIPTool/app/src/nogms/java"
+    )
+    source_dirs = []
+    for p in [
+        "examples/android/CHIPTool/app/src/main/java",
+        chiptool_flavor_src,
+        "examples/tv-casting-app/android/App/app/src/main/java",
+        "examples/tv-casting-app/android/App/app/src/compat/java",
+        "examples/tv-app/android/App/common-api/src/main/java",
+        "examples/tv-app/android/App/platform-app/src/main/java",
+        "examples/tv-app/android/App/content-app/src/main/java",
+        "examples/tv-casting-app/android/App/app/src/main/jni",
+        "examples/tv-casting-app/android/App/app/src/compat/jni",
+    ]:
+        for d in sorted(chip_root.glob(p)):
+            source_dirs.append(str(d))
+
+    jacoco_cli_jar: Path | None = None
+    for search_root in (out_dir, chip_root / "out"):
+        if not search_root.is_dir():
+            continue
+        matches = sorted(search_root.rglob("jacococli*.jar"))
+        for match in matches:
+            if match.is_file():
+                jacoco_cli_jar = match
+                break
+        if jacoco_cli_jar is not None:
+            break
+
+    if jacoco_cli_jar is None:
+        logger.warning(
+            "Skipping Android JaCoCo coverage: jacococli.jar not found under %s or %s",
+            out_dir,
+            chip_root / "out",
+        )
+        return False
+
+    jacoco_info = output_dir / "jacoco.info"
+    jacoco_info.unlink(missing_ok=True)
+    cmd = [
+        sys.executable,
+        str(chip_root / "src/test_driver/linux-cirque/helper/jacoco_to_lcov.py"),
+        "--ec-dir",
+        str(out_dir / "profraw"),
+        "--class-dirs",
+        ",".join(class_dirs),
+        "--source-dirs",
+        ",".join(source_dirs),
+        "--output",
+        str(jacoco_info),
+        "--chip-root",
+        str(chip_root),
+        "--timeout",
+        str(timeout),
+        "--jacoco-cli",
+        str(jacoco_cli_jar),
+    ]
+
+    try:
+        subprocess.run(cmd, check=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        logger.warning("jacoco_to_lcov timed out after %ss: %s", timeout, e)
+        return False
+    except subprocess.CalledProcessError as e:
+        logger.warning(
+            "jacoco_to_lcov failed (returncode=%d): %s", e.returncode, e
+        )
+        return False
+    except OSError as e:
+        logger.warning("Failed to invoke jacoco_to_lcov: %s", e)
+        return False
+
+    if not jacoco_info.is_file() or jacoco_info.stat().st_size == 0:
+        logger.warning(
+            "jacoco_to_lcov produced missing or empty tracefile: %s",
+            jacoco_info,
+        )
+        return False
+
+    with open(jacoco_info, encoding="utf-8") as f_in, open(
+        raw_info, "a", encoding="utf-8"
+    ) as f_out:
+        f_out.write("\n" + f_in.read())
+    logger.info(
+        "CIRQUE_COVERAGE_TIMINGS: jacoco=%.2fs",
+        time.monotonic() - t_jacoco,
+    )
+    return True
+
+
 def _clean_stale_outputs(
     output_dir: Path, *, preserve: set[Path] | None = None
 ) -> None:
@@ -938,6 +1173,7 @@ def _clean_stale_outputs(
     stale_names = (
         "lcov_raw.info",
         "lcov.info",
+        "jacoco.info",
         "llvm_merged.profdata",
         "tmp.profdata",
         "coverage_summary.json",
@@ -1002,13 +1238,16 @@ def generate_coverage_report(out_dir: Path, output_dir: Path, chip_root: Path,
 
     gcov_captured = raw_info.exists() and raw_info.stat().st_size > 0
     if not gcov_captured:
-        # A run may exercise only the Android JNI libraries (no .gcda files).
+        # A run may exercise only Android native/Java code (no .gcda files).
         raw_info.write_text("")
 
     llvm_appended = append_llvm_profraw_coverage(
         out_dir, output_dir, chip_root, raw_info, timeout=timeout
     )
-    if not gcov_captured and not llvm_appended:
+    jacoco_appended = append_jacoco_ec_coverage(
+        out_dir, output_dir, chip_root, raw_info, timeout=timeout
+    )
+    if not gcov_captured and not llvm_appended and not jacoco_appended:
         logger.error("lcov failed to generate %s", raw_info)
         raise RuntimeError(f"Failed to generate {raw_info}")
 
