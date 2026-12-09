@@ -389,9 +389,9 @@ jobs:
             - name: Prune raw coverage files before log upload
               if: ${{ always() && !env.ACT }}
               run: |
-                  sudo find /tmp/cirque_test_output -type f \( -name 'lcov_raw.info' -o -name '*.profraw' \) -delete 2>/dev/null || true
+                  sudo find /tmp/cirque_test_output -type f \( -name 'lcov_raw.info' -o -name '*.profraw' -o -name '*.ec' \) -delete 2>/dev/null || true
                   sudo rm -rf /tmp/cirque_test_output/coverage_report/html /tmp/cirque_test_output/coverage_report/lcov.info 2>/dev/null || true
-                  sudo rm -f /tmp/cirque_test_output/aggregated_coverage/lcov*.info 2>/dev/null || true
+                  sudo rm -f /tmp/cirque_test_output/aggregated_coverage/lcov*.info /tmp/cirque_test_output/aggregated_coverage/jacoco.info 2>/dev/null || true
                   sudo rm -rf /tmp/cirque_test_output/aggregated_coverage/html 2>/dev/null || true
                   sudo rm -f /tmp/cirque_test_output/aggregated_coverage/*.profdata 2>/dev/null || true
 
@@ -501,7 +501,15 @@ jobs:
                   fi
                   cov_list="$(mktemp)"
                   trap 'rm -f "$cov_list"' EXIT
-                  find "out/$ANDROID_TARGET" -path '*/lib/jni/*/*.so' ! -path '*/obj/*' -type f -print0 2>/dev/null > "$cov_list" || true
+                  find "out/$ANDROID_TARGET" \( -path '*/lib/jni/*/*.so' -o -path '*/classes/*' -o -path '*/kotlin-classes/*' -o -name 'jacococli.jar' -o -name 'cirque-coverage-excludes.txt' \) ! -path '*/obj/*' ! -path '*/instrumented/*' ! -path '*/intermediates/classes/*' ! -path '*/instrument*CirqueCoverageClasses/*' -type f -print0 2>/dev/null > "$cov_list" || true
+                  if [ "$is_coverage" -eq 1 ] && ! grep -zqE '(^|/)jacococli\.jar$' "$cov_list"; then
+                    echo "::error::Required JaCoCo CLI jar (jacococli.jar) not found under out/$ANDROID_TARGET" >&2
+                    exit 1
+                  fi
+                  if [ "$is_coverage" -eq 1 ] && ! grep -zqE '(^|/)cirque-coverage-excludes\.txt$' "$cov_list"; then
+                    echo "::error::Required JaCoCo excludes manifest (cirque-coverage-excludes.txt) not found under out/$ANDROID_TARGET" >&2
+                    exit 1
+                  fi
                   ndk_llvm_files=()
                   if [ "$ANDROID_TARGET" = "android-x64-chip-tool-coverage" ]; then
                     ndk_base="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
@@ -782,6 +790,41 @@ jobs:
                     ndk_mount_dest="$ndk_host_dir"
                     ndk_docker_args+=(--env "ANDROID_NDK_ROOT=$ndk_host_dir" --volume "$ndk_host_dir:$ndk_host_dir:ro")
                   fi
+                  java_docker_args=()
+                  java_home_dir="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}"
+                  if { [ -z "$java_home_dir" ] || [ ! -x "$java_home_dir/bin/java" ]; } && command -v java >/dev/null 2>&1; then
+                    java_bin_real="$(readlink -f "$(command -v java)")"
+                    java_home_dir="$(dirname "$(dirname "$java_bin_real")")"
+                  fi
+                  if [ -n "$java_home_dir" ] && [ -x "$java_home_dir/bin/java" ]; then
+                    java_home_real="$(realpath "$java_home_dir")"
+                    java_docker_args+=(--env "JAVA_HOME=$java_home_real")
+                    case "$java_home_real" in
+                      /usr/lib/jvm | /usr/lib/jvm/*)
+                        java_docker_args+=(--volume /usr/lib/jvm:/usr/lib/jvm:ro)
+                        ;;
+                      *)
+                        java_mount_needed=1
+                        for mount_candidate in "$PWD" /tmp "${ANDROID_HOME:-}" "$ndk_mount_dest"; do
+                          [ -n "$mount_candidate" ] || continue
+                          mount_dest="$(realpath -s -m -- "$mount_candidate")"
+                          if [ -z "$mount_dest" ] || [ "$mount_dest" = "/" ]; then
+                            continue
+                          fi
+                          if [ "$java_home_real" = "$mount_dest" ] || [[ "$java_home_real" == "$mount_dest"/* ]]; then
+                            java_mount_needed=0
+                            break
+                          fi
+                        done
+                        if [ "$java_mount_needed" -eq 1 ]; then
+                          java_docker_args+=(--volume "$java_home_real:$java_home_real:ro")
+                        fi
+                        ;;
+                    esac
+                  else
+                    echo "::error::No executable host JDK found for Android JaCoCo coverage reporting" >&2
+                    exit 1
+                  fi
                   integrations/docker/images/stage-2/chip-build-cirque/run.sh \
                      --env LOG_DIR=/tmp/cirque_test_output \
                      --env CLEANUP_DOCKER_FOR_CI=1 \
@@ -792,6 +835,7 @@ jobs:
                      --env ANDROID_SDK_ROOT="$ANDROID_HOME" \
                      --env ANDROID_AVD_HOME="$HOME/.android/avd" \
                      "${ndk_docker_args[@]}" \
+                     "${java_docker_args[@]}" \
                      --privileged \
                      --volume /tmp:/tmp \
                      --volume /dev/pts:/dev/pts \
@@ -824,9 +868,9 @@ jobs:
             - name: Prune raw coverage files before log upload
               if: ${{ always() && !env.ACT }}
               run: |
-                  sudo find /tmp/cirque_test_output -type f \( -name 'lcov_raw.info' -o -name '*.profraw' \) -delete 2>/dev/null || true
+                  sudo find /tmp/cirque_test_output -type f \( -name 'lcov_raw.info' -o -name '*.profraw' -o -name '*.ec' \) -delete 2>/dev/null || true
                   sudo rm -rf /tmp/cirque_test_output/coverage_report/html /tmp/cirque_test_output/coverage_report/lcov.info 2>/dev/null || true
-                  sudo rm -f /tmp/cirque_test_output/aggregated_coverage/lcov*.info 2>/dev/null || true
+                  sudo rm -f /tmp/cirque_test_output/aggregated_coverage/lcov*.info /tmp/cirque_test_output/aggregated_coverage/jacoco.info 2>/dev/null || true
                   sudo rm -rf /tmp/cirque_test_output/aggregated_coverage/html 2>/dev/null || true
                   sudo rm -f /tmp/cirque_test_output/aggregated_coverage/*.profdata 2>/dev/null || true
 

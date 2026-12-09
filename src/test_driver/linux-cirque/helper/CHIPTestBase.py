@@ -798,6 +798,7 @@ class CHIPVirtualHome:
                             (
                                 "com.google.chip.chiptool",
                                 "com.matter.tv.server",
+                                "com.example.contentapp",
                                 "com.chip.casting",
                             ),
                         )

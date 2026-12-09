@@ -319,6 +319,16 @@ function __cirquetest_generate_coverage_report() {
     if [[ -z "$ndk_root" && -x "$REPO_DIR/out/android-ndk-llvm/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-profdata" ]]; then
         ndk_root="$REPO_DIR/out/android-ndk-llvm"
     fi
+    local java_home_dir="${JAVA_HOME_17_X64:-${JAVA_HOME:-}}"
+    local java_home_real=""
+    if [[ -z "$java_home_dir" || ! -x "$java_home_dir/bin/java" ]] && command -v java >/dev/null 2>&1; then
+        local java_bin_real
+        java_bin_real="$(readlink -f "$(command -v java)")"
+        java_home_dir="$(dirname "$(dirname "$java_bin_real")")"
+    fi
+    if [[ -n "$java_home_dir" && -x "$java_home_dir/bin/java" ]]; then
+        java_home_real="$(realpath "$java_home_dir")"
+    fi
     mkdir -p "$cov_dir"
     cd "$REPO_DIR"
     local rc=0
@@ -330,6 +340,9 @@ function __cirquetest_generate_coverage_report() {
         fi
         if [[ -n "${CIRQUE_GCOV_TOOL:-}" ]]; then
             docker_extra+=(--env "CIRQUE_GCOV_TOOL=$CIRQUE_GCOV_TOOL")
+        fi
+        if [[ -n "${MATTER_ENABLE_GMS+x}" ]]; then
+            docker_extra+=(--env "MATTER_ENABLE_GMS=$MATTER_ENABLE_GMS")
         fi
         if [[ -d /opt/android ]]; then
             docker_extra+=(--volume /opt/android:/opt/android:ro)
@@ -344,6 +357,20 @@ function __cirquetest_generate_coverage_report() {
                 esac
             fi
             docker_extra+=(--env "ANDROID_NDK_ROOT=$ndk_root")
+        fi
+        if [[ -n "$java_home_real" ]]; then
+            case "$java_home_real" in
+                /usr/lib/jvm | /usr/lib/jvm/*)
+                    docker_extra+=(--volume /usr/lib/jvm:/usr/lib/jvm:ro)
+                    ;;
+                /opt/android | /opt/android/* | "$REPO_DIR" | "$REPO_DIR"/* | /tmp | /tmp/*) ;;
+                *)
+                    if [[ -z "$ndk_root" || ("$java_home_real" != "$ndk_root" && "$java_home_real" != "$ndk_root"/*) ]]; then
+                        docker_extra+=(--volume "$java_home_real:$java_home_real:ro")
+                    fi
+                    ;;
+            esac
+            docker_extra+=(--env "JAVA_HOME=$java_home_real")
         fi
         local cov_mount
         for cov_mount in "$out_dir" "$cov_dir"; do
@@ -394,6 +421,9 @@ function __cirquetest_generate_coverage_report() {
                 cov_env+=(PATH="$ndk_bin:$PATH")
             fi
         fi
+        if [[ -n "$java_home_real" ]]; then
+            cov_env+=(JAVA_HOME="$java_home_real")
+        fi
         env "${cov_env[@]}" \
             timeout --kill-after=30s "${cov_timeout}s" \
             python3 "$TEST_DIR/helper/coverage_report.py" \
@@ -437,7 +467,7 @@ function __cirquetest_collect_profile_files() {
             copy_failed=1
             break
         fi
-    done < <(find "$search_root" \( -path "$dest_root" -o -path "$staging_dir" -o -path "${dest_parent%/}/.profraw_staging.*" -o -path "${dest_parent%/}/.profraw_backup.*" \) -prune -o -type f \( -name "*.profraw" \) -print0 2>/dev/null)
+    done < <(find "$search_root" \( -path "$dest_root" -o -path "$staging_dir" -o -path "${dest_parent%/}/.profraw_staging.*" -o -path "${dest_parent%/}/.profraw_backup.*" \) -prune -o -type f \( -name "*.profraw" -o -name "*.ec" \) -print0 2>/dev/null)
     if ((copy_failed)); then
         rm -rf "$staging_dir"
         echo "Warning: Failed to stage profile files from $search_root; keeping existing $dest_root" >&2
@@ -487,7 +517,7 @@ function __cirquetest_run_coverage_report() {
     if [[ -n "$profile_search_root" ]]; then
         __cirquetest_collect_profile_files "$profile_search_root" "$out_dir/profraw" || true
     fi
-    find "$out_dir" \( -name "*.gcda" -o -name "*.profraw" \) -exec chown "$(id -u):$(id -g)" {} + 2>/dev/null || true
+    find "$out_dir" \( -name "*.gcda" -o -name "*.profraw" -o -name "*.ec" \) -exec chown "$(id -u):$(id -g)" {} + 2>/dev/null || true
     chmod -R a+rX "$out_dir" 2>/dev/null || true
     local rc=0
     __cirquetest_generate_coverage_report "$out_dir" "$cov_dir" || rc=$?
@@ -613,7 +643,7 @@ function cirquetest_run_test() {
     FLASK_PID=""
     FLASK_CLEANED=0
     if [[ "${CIRQUE_COVERAGE:-0}" = "1" && "${CIRQUE_IN_RUN_ALL_TESTS:-0}" != "1" ]]; then
-        find "$REPO_DIR/out/debug" \( -name "*.gcda" -o -name "*.profraw" \) -delete 2>/dev/null || true
+        find "$REPO_DIR/out/debug" \( -name "*.gcda" -o -name "*.profraw" -o -name "*.ec" \) -delete 2>/dev/null || true
         rm -rf "$REPO_DIR/out/debug/profraw" 2>/dev/null || true
     fi
     trap '__cirquetest_on_interrupt INT' INT
@@ -672,7 +702,7 @@ function __cirquetest_run_tests() {
     mkdir -p "$LOG_DIR"
     if [[ "${CIRQUE_COVERAGE:-0}" = "1" ]]; then
         echo "Zeroing coverage counters for aggregated test suite..."
-        find "$REPO_DIR/out/debug" \( -name "*.gcda" -o -name "*.profraw" \) -delete 2>/dev/null || true
+        find "$REPO_DIR/out/debug" \( -name "*.gcda" -o -name "*.profraw" -o -name "*.ec" \) -delete 2>/dev/null || true
         rm -rf "$REPO_DIR/out/debug/profraw" 2>/dev/null || true
         chmod -R a+rX "$REPO_DIR/out/debug" 2>/dev/null || true
     fi

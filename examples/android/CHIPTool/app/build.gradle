@@ -158,4 +158,9 @@ repositories {
     mavenCentral()
 }
 
+ext.cirqueCoverageExcludes = [
+    '**/Cluster*Mapping*.class',
+    '**/*Companion*.class',
+    '**/CHIPToolActivity*.class',
+]
 apply from: '../../cirque-coverage.gradle'
