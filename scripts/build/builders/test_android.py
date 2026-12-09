@@ -165,7 +165,7 @@ class TestAndroidBuilderCoverage(unittest.TestCase):
                 "cirque-coverage.gradle",
             )
         )
-        with open(gradle_path, "r", encoding="utf-8") as f:
+        with open(gradle_path, encoding="utf-8") as f:
             content = f.read()
         self.assertIn("gradleProperty('cirqueCoverage')", content)
         self.assertNotIn("environmentVariable('CIRQUE_COVERAGE')", content)
