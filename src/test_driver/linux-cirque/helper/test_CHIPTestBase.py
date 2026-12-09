@@ -580,6 +580,9 @@ class TestCHIPTestBase(unittest.TestCase):
             )
 
     def test_execute_device_cmd_injects_gcov_prefix_for_daemon_and_foreground(self):
+        import shlex
+        from urllib.parse import unquote
+
         home = self._make_home()
         self.state["device_cmd_response"] = {"return_code": 0, "output": "ok\n"}
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -601,7 +604,7 @@ class TestCHIPTestBase(unittest.TestCase):
                 )
                 home.execute_device_cmd(
                     "dev-00000000-xxxx",
-                    "cd /tmp && python3 script.py",
+                    'sh -c "nohup python3 -u /tmp/helper.py & echo $! > /tmp/helper.pid"',
                 )
                 home.execute_device_cmd(
                     "dev-00000000-xxxx",
@@ -611,15 +614,28 @@ class TestCHIPTestBase(unittest.TestCase):
 
         cmd_reqs = [p for p in self.state["requests"] if p.startswith("/device_cmd/")]
         self.assertEqual(len(cmd_reqs), 5)
-        self.assertIn("CHIPCirqueDaemon.py%20--%20run%20env%20GCOV_PREFIX=", cmd_reqs[0])
-        self.assertIn("GCOV_PREFIX_STRIP=3", cmd_reqs[0])
-        self.assertIn("/export%20GCOV_PREFIX=", cmd_reqs[1])
-        self.assertIn("GCOV_PREFIX_STRIP=3;%20", cmd_reqs[1])
-        self.assertIn("/export%20GCOV_PREFIX=", cmd_reqs[2])
-        self.assertIn("GCOV_PREFIX_STRIP=3;%20cd%20", cmd_reqs[2])
-        self.assertIn("/export%20GCOV_PREFIX=", cmd_reqs[3])
-        self.assertIn("GCOV_PREFIX_STRIP=3;%20FOO=1%20chip-tool", cmd_reqs[3])
-        self.assertNotIn("GCOV_PREFIX=", cmd_reqs[4])
+        prefix = "/device_cmd/home-1/dev-00000000-xxxx/"
+        decoded_cmds = [unquote(p.removeprefix(prefix).split("?", 1)[0]) for p in cmd_reqs]
+        argvs = [shlex.split(c) for c in decoded_cmds]
+        expected_env = [f"GCOV_PREFIX={repo_dir}", "GCOV_PREFIX_STRIP=3"]
+        # Match Docker SDK container.exec_run(cmd): string cmds are split via shlex without a shell.
+        self.assertEqual(
+            argvs[0],
+            ["CHIPCirqueDaemon.py", "--", "run", "env", *expected_env, f"{repo_dir}/out/debug/standalone/chip-lighting-app"],
+        )
+        self.assertEqual(
+            argvs[1],
+            ["env", *expected_env, f"{repo_dir}/out/debug/standalone/chip-tool", "onoff", "on", "1", "1"],
+        )
+        self.assertEqual(
+            argvs[2],
+            ["env", *expected_env, "sh", "-c", "nohup python3 -u /tmp/helper.py & echo $! > /tmp/helper.pid"],
+        )
+        self.assertEqual(
+            argvs[3],
+            ["env", *expected_env, "FOO=1", "chip-tool", "onoff", "on", "1", "1"],
+        )
+        self.assertEqual(argvs[4], ["ot-ctl", "state"])
 
     def test_collect_android_coverage_suppresses_base64_log_output(self):
         import base64
