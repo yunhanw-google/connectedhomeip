@@ -730,6 +730,7 @@ class TestCHIPTestBase(unittest.TestCase):
                 {"return_code": 0, "output": ""},
                 {"return_code": 0, "output": "Broadcast completed\n"},
                 {"return_code": 0, "output": framed},
+                {"return_code": 0, "output": framed},
             ]
             call_kwargs = []
 
@@ -741,14 +742,17 @@ class TestCHIPTestBase(unittest.TestCase):
                 home.collect_android_coverage("dev-00000000-xxxx", ("com.google.chip.chiptool",))
 
             pull_calls = [(c, kw) for c, kw in call_kwargs if "base64" in c]
-            self.assertEqual(len(pull_calls), 1)
+            self.assertEqual(len(pull_calls), 2)
             self.assertTrue(all(kw.get("log_output") is False for _, kw in pull_calls))
             self.assertTrue(all("adb exec-out" not in c for c, _ in pull_calls))
             self.assertTrue(all(c.startswith("sh -c ") for c, _ in pull_calls))
             self.assertTrue(all("adb shell" in c and "base64 files/" in c for c, _ in pull_calls))
-            self.assertFalse(any(".ec" in c for c, _ in call_kwargs))
-            out_file = Path(tmpdir) / "dev-0000_com.google.chip.chiptool_coverage.profraw"
-            self.assertEqual(out_file.read_bytes(), b"FAKE_COVERAGE_PAYLOAD")
+            self.assertTrue(any(".ec" in c for c, _ in pull_calls))
+            self.assertTrue(any(".profraw" in c for c, _ in pull_calls))
+            ec_file = Path(tmpdir) / "dev-0000_com.google.chip.chiptool_coverage.ec"
+            profraw_file = Path(tmpdir) / "dev-0000_com.google.chip.chiptool_coverage.profraw"
+            self.assertEqual(ec_file.read_bytes(), b"FAKE_COVERAGE_PAYLOAD")
+            self.assertEqual(profraw_file.read_bytes(), b"FAKE_COVERAGE_PAYLOAD")
 
     def test_extract_sentinel_base64_handles_crlf_and_spaces(self):
         import base64
@@ -789,9 +793,11 @@ class TestCHIPTestBase(unittest.TestCase):
                 {"return_code": 0, "output": ""},
                 {"return_code": 0, "output": "Broadcast completed\n"},
                 {"return_code": 0, "output": noisy_good},
+                {"return_code": 0, "output": noisy_good},
                 {"return_code": 0, "output": "package:/data/app/pkg_corrupt.apk\n"},
                 {"return_code": 0, "output": ""},
                 {"return_code": 0, "output": "Broadcast completed\n"},
+                {"return_code": 0, "output": corrupt_framed},
                 {"return_code": 0, "output": corrupt_framed},
             ]
             with mock.patch.object(home, "execute_device_cmd", side_effect=responses):
@@ -800,9 +806,13 @@ class TestCHIPTestBase(unittest.TestCase):
                     ("com.google.chip.chiptool", "com.chip.casting"),
                 )
 
+            good_ec = Path(tmpdir) / "dev-0000_com.google.chip.chiptool_coverage.ec"
             good_file = Path(tmpdir) / "dev-0000_com.google.chip.chiptool_coverage.profraw"
+            corrupt_ec = Path(tmpdir) / "dev-0000_com.chip.casting_coverage.ec"
             corrupt_file = Path(tmpdir) / "dev-0000_com.chip.casting_coverage.profraw"
+            self.assertEqual(good_ec.read_bytes(), b"CLEAN_BYTES")
             self.assertEqual(good_file.read_bytes(), b"CLEAN_BYTES")
+            self.assertFalse(corrupt_ec.exists())
             self.assertFalse(corrupt_file.exists())
 
             # Non-zero exit or missing sentinels must never write an artifact.
@@ -811,9 +821,11 @@ class TestCHIPTestBase(unittest.TestCase):
                 {"return_code": 0, "output": ""},
                 {"return_code": 0, "output": "Broadcast completed\n"},
                 {"return_code": 1, "output": noisy_good},
+                {"return_code": 1, "output": noisy_good},
                 {"return_code": 0, "output": "package:/data/app/pkg3.apk\n"},
                 {"return_code": 0, "output": ""},
                 {"return_code": 0, "output": "Broadcast completed\n"},
+                {"return_code": 0, "output": good_b64 + "\n"},
                 {"return_code": 0, "output": good_b64 + "\n"},
             ]
             with mock.patch.object(home, "execute_device_cmd", side_effect=responses_fail):
@@ -821,7 +833,9 @@ class TestCHIPTestBase(unittest.TestCase):
                     "dev-00000000-xxxx",
                     ("com.matter.tv.server", "com.missing.sentinels"),
                 )
+            self.assertFalse((Path(tmpdir) / "dev-0000_com.matter.tv.server_coverage.ec").exists())
             self.assertFalse((Path(tmpdir) / "dev-0000_com.matter.tv.server_coverage.profraw").exists())
+            self.assertFalse((Path(tmpdir) / "dev-0000_com.missing.sentinels_coverage.ec").exists())
             self.assertFalse((Path(tmpdir) / "dev-0000_com.missing.sentinels_coverage.profraw").exists())
 
     def test_collect_android_coverage_token_and_stale_removal_abort(self):
@@ -839,10 +853,11 @@ class TestCHIPTestBase(unittest.TestCase):
                 # First package: stale rm fails -> must skip broadcast & pull
                 {"return_code": 0, "output": "package:/data/app/pkg1.apk\n"},
                 {"return_code": 1, "output": "rm failed"},
-                # Second package: stale rm succeeds -> broadcast with token & pull token-scoped file
+                # Second package: stale rm succeeds -> broadcast with token & pull token-scoped files
                 {"return_code": 0, "output": "package:/data/app/pkg2.apk\n"},
                 {"return_code": 0, "output": ""},
                 {"return_code": 0, "output": "Broadcast completed\n"},
+                {"return_code": 0, "output": framed},
                 {"return_code": 0, "output": framed},
             ]
 
@@ -863,12 +878,17 @@ class TestCHIPTestBase(unittest.TestCase):
             self.assertIsNotNone(m)
             token = m.group(1)
             pull_cmds = [c for c, _ in cmds if "base64" in c]
-            self.assertEqual(len(pull_cmds), 1)
+            self.assertEqual(len(pull_cmds), 2)
+            self.assertTrue(any(f"files/coverage_{token}.ec" in c for c in pull_cmds))
             self.assertTrue(any(f"files/coverage_{token}.profraw" in c for c in pull_cmds))
             # Every command must have a bounded timeout <= OPTIONAL_CLEANUP_CMD_TIMEOUT_SEC
             for _, kw in cmds:
                 self.assertIsNotNone(kw.get("timeout"))
                 self.assertLessEqual(kw["timeout"], self.android_mod.OPTIONAL_CLEANUP_CMD_TIMEOUT_SEC)
+            self.assertEqual(
+                (Path(tmpdir) / "dev-0000_com.fresh.pkg_coverage.ec").read_bytes(),
+                b"FRESH_COV",
+            )
             self.assertEqual(
                 (Path(tmpdir) / "dev-0000_com.fresh.pkg_coverage.profraw").read_bytes(),
                 b"FRESH_COV",
@@ -891,6 +911,7 @@ class TestCHIPTestBase(unittest.TestCase):
                 {"return_code": 0, "output": "package:/data/app/ok.apk\n"},
                 {"return_code": 0, "output": ""},
                 {"return_code": 0, "output": "Broadcast completed\n"},
+                {"return_code": 0, "output": framed},
                 {"return_code": 0, "output": framed},
             ]
 
@@ -1012,6 +1033,7 @@ class TestCHIPTestBase(unittest.TestCase):
             {"return_code": 0, "output": ""},
             {"return_code": 0, "output": "Broadcast completed\n"},
             {"return_code": 1, "output": ""},
+            {"return_code": 1, "output": ""},
         ]
 
         def _fake_exec(device_id, cmd, **kwargs):
@@ -1025,7 +1047,7 @@ class TestCHIPTestBase(unittest.TestCase):
             home.collect_android_coverage("dev-00000000-xxxx", ("com.google.chip.chiptool",))
 
         pull_cmds = [c for c in cmds if "base64" in c]
-        self.assertEqual(len(pull_cmds), 1)
+        self.assertEqual(len(pull_cmds), 2)
         for full_cmd in pull_cmds:
             argv = shlex.split(full_cmd)
             self.assertEqual(argv[:2], ["sh", "-c"])

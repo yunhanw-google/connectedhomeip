@@ -22,17 +22,22 @@ import android.content.Context;
 import android.content.Intent;
 import android.util.Log;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.lang.reflect.Method;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 
-/** Shared debug-only broadcast helper that flushes native LLVM coverage profiles. */
+/**
+ * Shared debug-only broadcast helper that dumps JaCoCo Java/Kotlin execution data and optionally
+ * flushes native LLVM coverage profiles.
+ */
 public final class CoverageDumpHelper {
   private static final String TAG = "CoverageDumpHelper";
   public static final String EXTRA_COVERAGE_TOKEN = "coverage_token";
   private static final Pattern COVERAGE_TOKEN_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
+  private static final Object JACOCO_DUMP_LOCK = new Object();
   private static final Object NATIVE_FLUSH_LOCK = new Object();
 
   @FunctionalInterface
@@ -51,13 +56,22 @@ public final class CoverageDumpHelper {
 
   public static void handleDumpBroadcastAsync(
       BroadcastReceiver receiver, Context context, Intent intent, Set<String> allowedActions) {
+    handleDumpBroadcastAsync(receiver, context, intent, allowedActions, /* flushNative= */ true);
+  }
+
+  public static void handleDumpBroadcastAsync(
+      BroadcastReceiver receiver,
+      Context context,
+      Intent intent,
+      Set<String> allowedActions,
+      boolean flushNative) {
     if (receiver == null) {
-      handleDumpBroadcast(context, intent, allowedActions);
+      handleDumpBroadcast(context, intent, allowedActions, flushNative);
       return;
     }
     final BroadcastReceiver.PendingResult pendingResult = receiver.goAsync();
     if (pendingResult == null) {
-      handleDumpBroadcast(context, intent, allowedActions);
+      handleDumpBroadcast(context, intent, allowedActions, flushNative);
       return;
     }
     final Context appContext =
@@ -67,7 +81,7 @@ public final class CoverageDumpHelper {
     try {
       DUMP_EXECUTOR.execute(() -> {
         try {
-          handleDumpBroadcast(appContext, intent, allowedActions);
+          handleDumpBroadcast(appContext, intent, allowedActions, flushNative);
         } finally {
           pendingResult.finish();
         }
@@ -80,6 +94,11 @@ public final class CoverageDumpHelper {
 
   public static void handleDumpBroadcast(
       Context context, Intent intent, Set<String> allowedActions) {
+    handleDumpBroadcast(context, intent, allowedActions, /* flushNative= */ true);
+  }
+
+  public static void handleDumpBroadcast(
+      Context context, Intent intent, Set<String> allowedActions, boolean flushNative) {
     if (context == null || intent == null || allowedActions == null) {
       Log.w(TAG, "Ignoring coverage dump broadcast with null context, intent, or allowedActions");
       return;
@@ -109,7 +128,11 @@ public final class CoverageDumpHelper {
       return;
     }
 
-    flushNativeCoverage(filesDir, token);
+    dumpJacocoCoverage(filesDir, token);
+
+    if (flushNative) {
+      flushNativeCoverage(filesDir, token);
+    }
   }
 
   private static boolean writeCoverageAtomically(
@@ -158,6 +181,35 @@ public final class CoverageDumpHelper {
         }
       }
     }
+  }
+
+  private static boolean dumpJacocoCoverage(File filesDir, String token) {
+    return writeCoverageAtomically(
+        filesDir,
+        "ec",
+        token,
+        JACOCO_DUMP_LOCK,
+        "JaCoCo coverage",
+        tmpFile -> {
+          Class<?> rtClass = Class.forName("org.jacoco.agent.rt.RT");
+          Object agent = rtClass.getMethod("getAgent").invoke(null);
+          if (agent == null) {
+            Log.w(TAG, "JaCoCo RT.getAgent() returned null");
+            return false;
+          }
+          Class<?> agentInterface = Class.forName("org.jacoco.agent.rt.IAgent");
+          byte[] data =
+              (byte[])
+                  agentInterface.getMethod("getExecutionData", boolean.class).invoke(agent, false);
+          if (data == null || data.length == 0) {
+            Log.w(TAG, "JaCoCo agent returned empty execution data");
+            return false;
+          }
+          try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+            fos.write(data);
+          }
+          return true;
+        });
   }
 
   private static boolean flushNativeCoverage(File filesDir, String token) {
