@@ -157,7 +157,6 @@ class AndroidBuilder(Builder):
             )
         return True
 
-
     def _get_sdk_manager_paths(self):
         """Get list of possible SDK manager paths for Android SDK compatibility."""
         paths = []
@@ -571,7 +570,7 @@ class AndroidBuilder(Builder):
                     f"-PmatterBuildSrcDir={os.path.abspath(self.output_dir)}",
                     "-PmatterSdkSourceBuild=true",
                     f"-PmatterSourceBuildAbiFilters={self.board.AbiName()}",
-                        "assembleDebug",
+                    "assembleDebug",
                 ],
                 title="Building APP " + self.identifier,
             )
