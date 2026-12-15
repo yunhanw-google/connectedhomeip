@@ -36,7 +36,7 @@
 	platforms = linux
 [submodule "cirque"]
 	path = third_party/cirque/repo
-	url = https://github.com/openweave/cirque.git
+	url = https://github.com/yunhanw-google/cirque.git
 	branch  = master
 	platforms = linux
 [submodule "nanopb"]
